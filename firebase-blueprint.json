@@ -1,0 +1,132 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "User profile containing onboarding state and contact details",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "email": { "type": "string" },
+        "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "isBusinessOwner": { "type": "boolean" },
+        "wantsFinancialPlanning": { "type": "boolean" },
+        "onboardingComplete": { "type": "boolean" },
+        "passwordHash": { "type": "string" }
+      },
+      "required": ["id", "email", "name", "onboardingComplete"]
+    },
+    "Budget": {
+      "title": "Budget",
+      "description": "A budget sheet (personal, business, or combined)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "month": { "type": "string" },
+        "year": { "type": "number" },
+        "budgetType": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "userId", "name", "month", "year", "budgetType"]
+    },
+    "Section": {
+      "title": "Section",
+      "description": "A category section within a budget",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "budgetId": { "type": "string" },
+        "title": { "type": "string" },
+        "sortOrder": { "type": "number" }
+      },
+      "required": ["id", "budgetId", "title", "sortOrder"]
+    },
+    "Item": {
+      "title": "Item",
+      "description": "A specific income, expense, or savings item inside a section",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "sectionId": { "type": "string" },
+        "budgetId": { "type": "string" },
+        "label": { "type": "string" },
+        "amount": { "type": "number" },
+        "tag": { "type": "string" },
+        "category": { "type": "string" },
+        "sortOrder": { "type": "number" },
+        "flagged": { "type": "boolean" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "sectionId", "budgetId", "label", "amount", "sortOrder"]
+    },
+    "Goal": {
+      "title": "Goal",
+      "description": "A savings or payoff goal tracked by the user",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "targetAmount": { "type": "number" },
+        "currentAmount": { "type": "number" },
+        "targetDate": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "userId", "title", "targetAmount", "currentAmount"]
+    },
+    "Policy": {
+      "title": "Policy",
+      "description": "An insurance, life, medical, or financial policy document and coverage details",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "category": { "type": "string" },
+        "provider": { "type": "string" },
+        "policyNumber": { "type": "string" },
+        "premiumAmount": { "type": "number" },
+        "coverAmount": { "type": "number" },
+        "startDate": { "type": "string" },
+        "renewalDate": { "type": "string" },
+        "beneficiaries": { "type": "string" },
+        "notes": { "type": "string" },
+        "fileName": { "type": "string" },
+        "fileType": { "type": "string" },
+        "fileData": { "type": "string" },
+        "aiAnalysis": { "type": "object" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "userId", "name", "category", "provider", "premiumAmount"]
+    }
+  },
+  "firestore": {
+    "users/{userId}": {
+      "schema": "User",
+      "description": "Registered users"
+    },
+    "budgets/{budgetId}": {
+      "schema": "Budget",
+      "description": "User budgets"
+    },
+    "sections/{sectionId}": {
+      "schema": "Section",
+      "description": "Budget category sections"
+    },
+    "items/{itemId}": {
+      "schema": "Item",
+      "description": "Items in a budget section"
+    },
+    "goals/{goalId}": {
+      "schema": "Goal",
+      "description": "Financial goals"
+    },
+    "policies/{policyId}": {
+      "schema": "Policy",
+      "description": "User insurance and financial policies"
+    }
+  }
+}

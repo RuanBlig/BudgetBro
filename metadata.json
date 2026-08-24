@@ -1,0 +1,8 @@
+{
+  "name": "Remix BudgetBro",
+  "description": "Master your South African business & personal finances with AI-powered statement ingestion, budget management, insurance & policy vault, and automated policy risk analysis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
