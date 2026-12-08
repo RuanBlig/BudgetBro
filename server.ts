@@ -313,7 +313,8 @@ app.post('/api/upload/categorise', ...authed(async (req, res) => {
   const txs = (Array.isArray(req.body.transactions) ? req.body.transactions : []).slice(0, 2000) as Transaction[];
   if (!txs.length) return res.status(400).json({ error: 'No transactions in the selected date range.' });
   const type = req.body.type;
-  background(res, req.user.id, async () => ({ preview: await categoriseTransactions(txs.map((t) => ({ ...t, amount: Math.abs(money(t.amount)), description: str(t.description, 200) })), type) }));
+  const only = req.body.only === 'personal' || req.body.only === 'business' ? req.body.only : undefined;
+  background(res, req.user.id, async () => ({ preview: await categoriseTransactions(txs.map((t) => ({ ...t, amount: Math.abs(money(t.amount)), description: str(t.description, 200) })), type, only) }));
 }));
 
 app.post('/api/upload/parse-old-budget', requireAuth, wipeUploads, upload.single('file'), open(async (req, res) => {

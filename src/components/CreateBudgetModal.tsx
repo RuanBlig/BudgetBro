@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { FilePlus2, FileUp, Landmark, Sparkles, Trash2, UploadCloud, CheckCircle2, Gift, ShieldCheck } from 'lucide-react';
 import { api } from '../lib/api';
-import { createBudget, importBackup } from '../lib/vault';
+import { addPreviewToBudget, createBudget, importBackup } from '../lib/vault';
+import type { FullBudget } from '../lib/types';
 import { useAuth } from '../lib/auth';
 import { zar } from '../lib/format';
 import { ALL_SECTIONS, BUDGET_TYPE_LABEL, MONTHS } from '../lib/templates';
@@ -45,21 +46,20 @@ export default function CreateBudgetModal({ open, onClose, onCreated }: Props) {
   const [busy, setBusy] = useState(false);
   // Keeps the extracted transactions so the user can tweak dates without re-reading the statement.
   const [extracted, setExtracted] = useState<Transaction[] | null>(null);
+  // Combined budgets from statements run in two steps: business first (saved), then personal added to it.
+  const [savedBudget, setSavedBudget] = useState<FullBudget | null>(null);
+  const twoStep = tab === 'statement' && type === 'combined';
+  const step: 1 | 2 = savedBudget ? 2 : 1;
+  const side: 'personal' | 'business' = twoStep ? (step === 1 ? 'business' : 'personal') : type === 'business' ? 'business' : 'personal';
 
   useEffect(() => {
     if (!open) return;
     setTab('blank'); setStage('form'); setName(''); setType('personal'); setMonth(today.getMonth() + 1); setYear(today.getFullYear());
-    setPersonalPdf(null); setBusinessPdf(null); setDateFrom(''); setDateTo(''); setOldFile(null); setPreview(null); setTxStats(null); setError(''); setExtracted(null);
+    setPersonalPdf(null); setBusinessPdf(null); setDateFrom(''); setDateTo(''); setOldFile(null); setPreview(null); setTxStats(null); setError(''); setExtracted(null); setSavedBudget(null);
   }, [open]);
 
-  // Default the type to match which statements were uploaded
-  useEffect(() => {
-    if (tab !== 'statement') return;
-    if (personalPdf && businessPdf) setType('combined');
-    else if (businessPdf) setType('business');
-    else if (personalPdf) setType('personal');
-    setExtracted(null);
-  }, [personalPdf, businessPdf, tab]);
+  // A new file (or switching side) means the statement has to be read again.
+  useEffect(() => { setExtracted(null); }, [personalPdf, businessPdf, side]);
 
   const types: BudgetType[] = biz ? ['personal', 'business', 'combined'] : ['personal'];
   const oldIsJson = oldFile?.name.toLowerCase().endsWith('.json');
@@ -75,7 +75,8 @@ export default function CreateBudgetModal({ open, onClose, onCreated }: Props) {
 
   function startStatement() {
     setError('');
-    if (!personalPdf && !businessPdf) return setError('Please upload at least one bank statement PDF.');
+    const file = side === 'business' ? businessPdf : personalPdf;
+    if (!file) return setError(`Please upload your ${side} bank statement PDF.`);
     if (dateFrom && dateTo && dateFrom > dateTo) return setError('"Date From" must be before "Date To".');
     if (!name.trim()) return setError('Please give your budget a name.');
     if (extracted) return categorise(extracted);
@@ -85,10 +86,9 @@ export default function CreateBudgetModal({ open, onClose, onCreated }: Props) {
   async function runStatement() {
     setStage('working'); setError('');
     try {
-      setProgress('Reading your statement' + (personalPdf && businessPdf ? 's' : '') + '...');
+      setProgress(`Reading your ${side} statement...`);
       const form = new FormData();
-      if (personalPdf) form.append('personal', personalPdf);
-      if (businessPdf) form.append('business', businessPdf);
+      form.append(side, (side === 'business' ? businessPdf : personalPdf)!);
       const ex = await api<{ transactions: Transaction[] }>('/api/upload/extract', { form });
       setExtracted(ex.transactions);
       await categorise(ex.transactions);
@@ -105,7 +105,7 @@ export default function CreateBudgetModal({ open, onClose, onCreated }: Props) {
       setTxStats({ total: all.length, kept: kept.length });
       if (!kept.length) throw new Error(`We found ${all.length} transactions, but none fall inside your date range. Adjust the dates and tap the button again.`);
       setProgress(`Sorting ${kept.length} transactions into budget categories...`);
-      const cat = await api<{ preview: ParsedPreview }>('/api/upload/categorise', { body: { transactions: kept, type } });
+      const cat = await api<{ preview: ParsedPreview }>('/api/upload/categorise', { body: { transactions: kept, type, ...(twoStep ? { only: side } : {}) } });
       setPreview(cat.preview);
       setStage('preview');
     } catch (e) {
@@ -153,9 +153,25 @@ export default function CreateBudgetModal({ open, onClose, onCreated }: Props) {
     if (!name.trim()) return setError('Please give your budget a name.');
     setBusy(true); setError('');
     try {
+      if (twoStep && step === 2 && savedBudget) {
+        const b = await addPreviewToBudget(savedBudget, preview);
+        onCreated(b.id); onClose();
+        return;
+      }
       const b = await createBudget({ name, type, month, year }, preview);
+      if (twoStep) {
+        // Business part saved. Now on to the personal statement.
+        setSavedBudget(b); setPreview(null); setTxStats(null); setExtracted(null); setStage('form');
+        return;
+      }
       onCreated(b.id); onClose();
     } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+  }
+
+  /** After step 1 the budget already exists, so closing should still open it. */
+  function close() {
+    if (savedBudget) onCreated(savedBudget.id);
+    onClose();
   }
 
   const removePreviewItem = (key: string, idx: number) =>
@@ -194,7 +210,7 @@ export default function CreateBudgetModal({ open, onClose, onCreated }: Props) {
 
   return (
     <>
-      <Modal open={open} onClose={stage === 'working' ? () => {} : onClose} title="Create Budget" wide>
+      <Modal open={open} onClose={stage === 'working' ? () => {} : close} title="Create Budget" wide>
         {stage === 'form' && (
           <div className="space-y-5">
             <div className="flex items-start gap-3 rounded-2xl border border-gold/40 bg-gold/10 p-4">
@@ -202,7 +218,7 @@ export default function CreateBudgetModal({ open, onClose, onCreated }: Props) {
               <p className="text-sm"><strong>BudgetBro is 100% free!</strong> Build a budget by hand, or let our AI read a bank statement or old budget for you, at no cost.</p>
             </div>
 
-            <div className="grid gap-2 sm:grid-cols-3">
+            {!savedBudget && <div className="grid gap-2 sm:grid-cols-3">
               {tabs.map((t) => (
                 <button key={t.id} onClick={() => { setTab(t.id); setError(''); }} className={`flex items-center gap-3 rounded-xl border-2 p-3 text-left transition ${tab === t.id ? 'border-emerald bg-emerald/5' : 'border-line hover:border-neutral-300'}`}>
                   <t.icon size={20} className={tab === t.id ? 'text-emerald' : 'text-neutral-400'} />
@@ -212,7 +228,7 @@ export default function CreateBudgetModal({ open, onClose, onCreated }: Props) {
                   </span>
                 </button>
               ))}
-            </div>
+            </div>}
 
             {tab === 'blank' && (
               <div className="space-y-4">
@@ -224,12 +240,11 @@ export default function CreateBudgetModal({ open, onClose, onCreated }: Props) {
 
             {tab === 'statement' && (
               <div className="space-y-4">
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <DropZone label="Personal Bank Statement (PDF)" accept="application/pdf,.pdf" file={personalPdf} onFile={setPersonalPdf} />
-                  {biz
-                    ? <DropZone label="Business Bank Statement (PDF)" accept="application/pdf,.pdf" file={businessPdf} onFile={setBusinessPdf} />
-                    : <div className="grid place-items-center rounded-2xl border-2 border-dashed border-line p-4 text-center text-xs text-neutral-500">Business statements unlock when you mark yourself as a business owner in your profile.</div>}
-                </div>
+                {step === 1 && basics}
+                {twoStep && <StepBanner step={step} name={savedBudget?.name} />}
+                {side === 'business'
+                  ? <DropZone label="Business Bank Statement (PDF)" accept="application/pdf,.pdf" file={businessPdf} onFile={setBusinessPdf} />
+                  : <DropZone label="Personal Bank Statement (PDF)" accept="application/pdf,.pdf" file={personalPdf} onFile={setPersonalPdf} />}
                 <div className="rounded-2xl border border-line p-4">
                   <p className="text-sm font-bold">Statement Date Range Filter</p>
                   <p className="mb-3 text-xs text-neutral-500">Got a 2 or 3 month statement? Pick the dates for this budget so other months don't inflate it.</p>
@@ -238,10 +253,10 @@ export default function CreateBudgetModal({ open, onClose, onCreated }: Props) {
                     <Field label="Date To"><input type="date" className="input" value={dateTo} onChange={(e) => setDateTo(e.target.value)} /></Field>
                   </div>
                 </div>
-                {basics}
                 {PRIVACY_NOTE}
                 <ErrorNote>{error}</ErrorNote>
-                <button className="btn-dark w-full py-3" onClick={startStatement}><Sparkles size={16} className="text-gold" /> {extracted ? 'Re-run with these dates' : 'Parse statement for free'}</button>
+                <button className="btn-dark w-full py-3" onClick={startStatement}><Sparkles size={16} className="text-gold" /> {extracted ? 'Re-run with these dates' : `Parse ${side} statement for free`}</button>
+                {twoStep && step === 2 && <button className="w-full text-center text-sm font-semibold text-neutral-600 hover:text-ink" onClick={close}>Skip, I'll add personal items later</button>}
               </div>
             )}
 
@@ -273,11 +288,11 @@ export default function CreateBudgetModal({ open, onClose, onCreated }: Props) {
             <div className="flex items-start gap-3 rounded-2xl bg-emerald/5 p-4">
               <CheckCircle2 className="mt-0.5 shrink-0 text-emerald" />
               <div className="text-sm">
-                <p className="font-bold">Here's your categorised budget. Check it, then save.</p>
+                <p className="font-bold">{twoStep ? `Step ${step} of 2: here's your ${side} spending. Check it, then ${step === 1 ? 'save' : 'add it to your budget'}.` : "Here's your categorised budget. Check it, then save."}</p>
                 {txStats && <p className="text-neutral-600">{txStats.kept} of {txStats.total} transactions used{dateFrom || dateTo ? ' (filtered to your date range)' : ''}. Remove anything that doesn't belong.</p>}
               </div>
             </div>
-            {basics}
+            {step === 1 && basics}
             <div className="max-h-[40vh] space-y-3 overflow-y-auto pr-1">
               {preview.sections.length === 0 && <p className="text-sm text-neutral-500">Nothing could be categorised. You can still save and add items by hand.</p>}
               {preview.sections.map((s) => {
@@ -298,7 +313,7 @@ export default function CreateBudgetModal({ open, onClose, onCreated }: Props) {
               })}
             </div>
             <ErrorNote>{error}</ErrorNote>
-            <button className="btn-primary w-full py-3" disabled={busy} onClick={savePreview}>{busy && <Spinner />} Save budget</button>
+            <button className="btn-primary w-full py-3" disabled={busy} onClick={savePreview}>{busy && <Spinner />} {!twoStep ? 'Save budget' : step === 1 ? 'Save & add personal statement' : 'Add to budget'}</button>
           </div>
         )}
       </Modal>
@@ -333,6 +348,22 @@ function DropZone({ label, accept, file, onFile }: { label: string; accept: stri
       ) : (
         <p className="mt-1 text-xs text-neutral-500">Drag and drop, or tap to choose</p>
       )}
+    </div>
+  );
+}
+
+function StepBanner({ step, name }: { step: 1 | 2; name?: string }) {
+  return (
+    <div className="rounded-2xl border border-emerald/30 bg-emerald/5 p-4 text-sm">
+      <div className="flex gap-2">
+        {[1, 2].map((n) => <span key={n} className={`h-1.5 flex-1 rounded-full ${n <= step ? 'bg-emerald' : 'bg-line'}`} />)}
+      </div>
+      <p className="mt-3 font-bold">Step {step} of 2: {step === 1 ? 'Business statement' : 'Personal statement'}</p>
+      <p className="text-neutral-600">
+        {step === 1
+          ? "We'll sort your business account first, so nothing gets mixed up. Then you'll add your personal statement."
+          : <>Business side saved to <strong>{name}</strong>. Now upload your personal statement and we'll add it to the same budget.</>}
+      </p>
     </div>
   );
 }

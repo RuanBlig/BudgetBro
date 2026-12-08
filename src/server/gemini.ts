@@ -83,8 +83,9 @@ async function askJson<T>(parts: Part[]): Promise<T> {
   throw new AiError('The AI service had a problem reading your document. Please try again in a minute.', 502);
 }
 
-function sectionGuide(type: BudgetType) {
+function sectionGuide(type: BudgetType, only?: 'personal' | 'business') {
   return templateFor(type)
+    .filter((s) => !only || s.group === only)
     .map((s) => `- ${s.key}: ${s.name} (${s.group}, ${s.role}). Typical lines: ${s.items.map((i) => i.name).join(', ')}`)
     .join('\n');
 }
@@ -118,8 +119,9 @@ Return JSON: {"transactions":[{"date":"YYYY-MM-DD","description":"string","amoun
 }
 
 // ---------- 2. Transactions -> budget preview ----------
-export async function categoriseTransactions(transactions: Transaction[], type: BudgetType): Promise<ParsedPreview> {
-  const valid = new Set(templateFor(type).map((s) => s.key));
+export async function categoriseTransactions(transactions: Transaction[], type: BudgetType, only?: 'personal' | 'business'): Promise<ParsedPreview> {
+  // "only" = one step of a combined budget: sort this statement into that side's sections and nothing else.
+  const valid = new Set(templateFor(type).filter((s) => !only || s.group === only).map((s) => s.key));
   const assignments: { i: number; section: string; item: string }[] = [];
 
   for (let start = 0; start < transactions.length; start += 250) {
@@ -127,7 +129,7 @@ export async function categoriseTransactions(transactions: Transaction[], type: 
     const list = chunk.map((t, i) => `${start + i}|${t.account}|${t.direction}|${t.amount}|${t.description}`).join('\n');
     const prompt = `Categorise these South African bank transactions into a ${type} budget.
 Sections (use the key):
-${sectionGuide(type)}
+${sectionGuide(type, only)}${only ? `\nThese are all from the user's ${only} bank account. Use only the sections above.` : ''}
 
 Rules:
 - Personal-account transactions go to personal sections (p_*), business-account ones to business sections (b_*) when both exist.

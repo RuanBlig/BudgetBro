@@ -80,6 +80,21 @@ export function buildBudget(data: BudgetBasics, preview?: ParsedPreview): FullBu
   };
 }
 
+/** Adds the lines from a preview into an existing budget's matching sections (step 2 of a combined budget). */
+export async function addPreviewToBudget(b: FullBudget, preview: ParsedPreview): Promise<FullBudget> {
+  const items = [...b.items];
+  for (const ps of preview.sections) {
+    const section = b.sections.find((s) => s.key === ps.key);
+    if (!section) continue;
+    let order = items.filter((i) => i.sectionId === section.id).length;
+    for (const l of ps.items) items.push({
+      id: newId(), budgetId: b.id, sectionId: section.id, name: String(l.name || 'Item').slice(0, 80),
+      planned: Number(l.planned) || 0, actual: Number(l.actual) || 0, kind: 'fixed', active: true, flagged: Boolean(l.flagged), order: order++,
+    });
+  }
+  return saveBudget({ ...b, items });
+}
+
 export async function createBudget(data: BudgetBasics, preview?: ParsedPreview): Promise<FullBudget> {
   return saveBudget(buildBudget(data, preview));
 }
