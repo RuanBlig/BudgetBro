@@ -1,4 +1,5 @@
 import { useEffect, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { Loader2, X, AlertCircle, CheckCircle2 } from 'lucide-react';
 
 export function Logo({ light = false, size = 'md' }: { light?: boolean; size?: 'md' | 'lg' }) {
@@ -21,8 +22,9 @@ export function Modal({ open, onClose, title, children, wide = false, footer }: 
     return () => { window.removeEventListener('keydown', onKey); document.body.style.overflow = ''; };
   }, [open, onClose]);
   if (!open) return null;
-  return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-[#1e2240]/35 p-0 backdrop-blur-sm sm:items-center sm:p-4" onMouseDown={onClose}>
+  // Render on <body> so a parent card's blur or overflow can't trap the pop-up inside it.
+  return createPortal(
+    <div className="fixed inset-0 z-[60] flex items-end justify-center bg-[#1e2240]/35 p-0 backdrop-blur-sm sm:items-center sm:p-4" onMouseDown={onClose}>
       <div role="dialog" aria-modal="true" className={`card !bg-white flex max-h-[92vh] w-full flex-col rounded-b-none shadow-2xl sm:rounded-2xl ${wide ? 'sm:max-w-3xl' : 'sm:max-w-lg'}`} onMouseDown={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between border-b border-line px-5 py-4">
           <h2 className="text-lg font-bold">{title}</h2>
@@ -31,7 +33,8 @@ export function Modal({ open, onClose, title, children, wide = false, footer }: 
         <div className="overflow-y-auto px-5 py-5">{children}</div>
         {footer && <div className="flex justify-end gap-2 border-t border-line px-5 py-3">{footer}</div>}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
