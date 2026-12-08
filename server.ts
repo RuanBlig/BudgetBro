@@ -243,6 +243,39 @@ vaultRoutes('budgets', MAX_BUDGETS);
 vaultRoutes('goals', MAX_GOALS);
 
 // ---------- document parsing (free) ----------
+/**
+ * AI reads can take longer than the hosting proxy allows for one request (it returns 504 after ~60s).
+ * So parse endpoints start the work in the background and answer 202 { jobId } straight away;
+ * the browser then polls GET /api/jobs/:id until it is done.
+ */
+type Job = { userId: string; state: 'pending' | 'done' | 'error'; result?: unknown; error?: string; status?: number; at: number };
+const jobs = new Map<string, Job>();
+const JOB_TTL = 30 * 60 * 1000;
+function background(res: Response, userId: string, work: () => Promise<unknown>) {
+  for (const [k, j] of jobs) if (Date.now() - j.at > JOB_TTL) jobs.delete(k);
+  const id = crypto.randomUUID();
+  const job: Job = { userId, state: 'pending', at: Date.now() };
+  jobs.set(id, job);
+  work().then(
+    (result) => { job.state = 'done'; job.result = result; },
+    (err: Error) => {
+      job.state = 'error';
+      if (err instanceof AiError) { job.error = err.message; job.status = err.status; }
+      else if (err instanceof AiUnavailableError) { job.error = err.message; job.status = 503; }
+      else { console.error('[job]', err); job.error = 'Eish, something went wrong on our side. Please try again.'; job.status = 500; }
+    },
+  );
+  res.status(202).json({ jobId: id });
+}
+
+app.get('/api/jobs/:id', ...authed((req, res) => {
+  const job = jobs.get(String(req.params.id));
+  if (!job || job.userId !== req.user.id) return res.status(404).json({ error: 'That upload has expired. Please try again.' });
+  if (job.state === 'pending') return res.json({ state: 'pending' });
+  if (job.state === 'error') return res.status(job.status || 500).json({ error: job.error });
+  res.json({ state: 'done', result: job.result });
+}));
+
 function parseLimitHit(req: AuthedRequest, res: Response): boolean {
   if (!limited(`parse:${req.user.id}`, PARSES_PER_DAY, DAY)) return false;
   res.status(429).json({ error: `You've used your ${PARSES_PER_DAY} free document parses for today. Please try again tomorrow.` });
@@ -258,10 +291,19 @@ app.post('/api/upload/extract', requireAuth, wipeUploads, upload.fields([{ name:
   const business = files?.business?.[0];
   if (!personal && !business) return res.status(400).json({ error: 'Please upload at least one bank statement PDF.' });
   for (const f of [personal, business]) if (f && f.mimetype !== 'application/pdf') return res.status(400).json({ error: 'Bank statements must be PDF files.' });
-  const transactions: Transaction[] = [];
-  if (personal) transactions.push(...(await extractTransactions(personal.buffer, 'personal')));
-  if (business) transactions.push(...(await extractTransactions(business.buffer, 'business')));
-  res.json({ transactions });
+  // wipeUploads zeroes the request's buffers when the response closes, so the job works on its own copies.
+  const pBuf = personal && Buffer.from(personal.buffer);
+  const bBuf = business && Buffer.from(business.buffer);
+  background(res, r.user.id, async () => {
+    try {
+      // Read both statements at the same time rather than one after the other.
+      const [p, b] = await Promise.all([
+        pBuf ? extractTransactions(pBuf, 'personal') : [],
+        bBuf ? extractTransactions(bBuf, 'business') : [],
+      ]);
+      return { transactions: [...p, ...b] as Transaction[] };
+    } finally { pBuf?.fill(0); bBuf?.fill(0); }
+  });
 }));
 
 app.post('/api/upload/categorise', ...authed(async (req, res) => {
@@ -270,8 +312,8 @@ app.post('/api/upload/categorise', ...authed(async (req, res) => {
   if (!isType(req.body.type)) return res.status(400).json({ error: 'Please choose a budget type.' });
   const txs = (Array.isArray(req.body.transactions) ? req.body.transactions : []).slice(0, 2000) as Transaction[];
   if (!txs.length) return res.status(400).json({ error: 'No transactions in the selected date range.' });
-  const preview = await categoriseTransactions(txs.map((t) => ({ ...t, amount: Math.abs(money(t.amount)), description: str(t.description, 200) })), req.body.type);
-  res.json({ preview });
+  const type = req.body.type;
+  background(res, req.user.id, async () => ({ preview: await categoriseTransactions(txs.map((t) => ({ ...t, amount: Math.abs(money(t.amount)), description: str(t.description, 200) })), type) }));
 }));
 
 app.post('/api/upload/parse-old-budget', requireAuth, wipeUploads, upload.single('file'), open(async (req, res) => {
@@ -282,8 +324,11 @@ app.post('/api/upload/parse-old-budget', requireAuth, wipeUploads, upload.single
   if (!f) return res.status(400).json({ error: 'Please choose a file.' });
   const ext = path.extname(f.originalname).toLowerCase();
   if (!['.pdf', '.csv', '.txt'].includes(ext)) return res.status(400).json({ error: 'Please upload a PDF, CSV or TXT file.' });
-  const preview = await parseOldBudget(f.buffer, f.mimetype, f.originalname);
-  res.json({ preview });
+  const buf = Buffer.from(f.buffer);
+  const { mimetype, originalname } = f;
+  background(res, r.user.id, async () => {
+    try { return { preview: await parseOldBudget(buf, mimetype, originalname) }; } finally { buf.fill(0); }
+  });
 }));
 
 // ---------- partner leads ----------
