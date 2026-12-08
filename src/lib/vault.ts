@@ -1,0 +1,117 @@
+/**
+ * Encrypted storage for budgets and goals. Everything is encrypted here, in the browser,
+ * before it's sent; the server only ever stores and returns sealed blobs.
+ */
+import { api } from './api';
+import { dataKey, decryptJson, encryptJson, type Sealed } from './crypto';
+import { summarise } from './calc';
+import { templateFor } from './templates';
+import type { Budget, BudgetSummary, BudgetType, FullBudget, Goal, Item, ParsedPreview, Section } from './types';
+
+interface VaultRecord extends Sealed { id: string; createdAt: string; updatedAt: string }
+
+export const newId = () => crypto.randomUUID();
+const now = () => new Date().toISOString();
+
+async function listDecrypted<T>(collection: 'budgets' | 'goals'): Promise<{ items: T[]; unreadable: number }> {
+  const { records } = await api<{ records: VaultRecord[] }>(`/api/${collection}`);
+  const key = dataKey();
+  let unreadable = 0;
+  const items: T[] = [];
+  for (const r of records) {
+    try { items.push(await decryptJson<T>(key, r)); } catch { unreadable++; }
+  }
+  return { items, unreadable };
+}
+
+async function put(collection: 'budgets' | 'goals', id: string, value: unknown) {
+  const sealed = await encryptJson(dataKey(), value);
+  await api(`/api/${collection}/${id}`, { method: 'PUT', body: sealed });
+}
+
+// ---------- budgets ----------
+export type BudgetRow = FullBudget & { summary: BudgetSummary };
+
+export async function listBudgets(): Promise<{ budgets: BudgetRow[]; unreadable: number }> {
+  const { items, unreadable } = await listDecrypted<FullBudget>('budgets');
+  const budgets = items
+    .map((b) => ({ ...b, summary: summarise(b.sections, b.items) }))
+    .sort((a, b) => b.year - a.year || b.month - a.month || b.updatedAt.localeCompare(a.updatedAt));
+  return { budgets, unreadable };
+}
+
+export async function getBudget(id: string): Promise<FullBudget> {
+  const { record } = await api<{ record: VaultRecord }>(`/api/budgets/${id}`);
+  return decryptJson<FullBudget>(dataKey(), record);
+}
+
+export async function saveBudget(b: FullBudget): Promise<FullBudget> {
+  const next = { ...b, updatedAt: now() };
+  await put('budgets', b.id, next);
+  return next;
+}
+
+export async function deleteBudget(id: string) {
+  await api(`/api/budgets/${id}`, { method: 'DELETE' });
+}
+
+type BudgetBasics = { name: string; type: BudgetType; month: number; year: number; notes?: string; givingPercent?: number; salaryCalc?: Budget['salaryCalc'] };
+
+/** New budget from the template. With a preview (AI parse or backup), lines come from it instead of the defaults. */
+export function buildBudget(data: BudgetBasics, preview?: ParsedPreview): FullBudget {
+  const ts = now();
+  const id = newId();
+  const sections: Section[] = [];
+  const items: Item[] = [];
+  templateFor(data.type).forEach((t, si) => {
+    const section: Section = { id: newId(), budgetId: id, key: t.key, name: t.name, group: t.group, role: t.role, order: si };
+    sections.push(section);
+    const lines = preview ? preview.sections.find((p) => p.key === t.key)?.items || [] : t.items.map((i) => ({ name: i.name, planned: 0, actual: 0 }));
+    lines.forEach((l, ii) => items.push({
+      id: newId(), budgetId: id, sectionId: section.id, name: String(l.name || 'Item').slice(0, 80),
+      planned: Number(l.planned) || 0, actual: Number(l.actual) || 0, kind: 'fixed', active: true, flagged: Boolean('flagged' in l && l.flagged), order: ii,
+    }));
+  });
+  return {
+    id, userId: '', name: data.name.trim() || 'My budget', type: data.type,
+    month: Math.min(12, Math.max(1, data.month || new Date().getMonth() + 1)), year: data.year || new Date().getFullYear(),
+    notes: data.notes || '', givingPercent: data.givingPercent ?? 10, salaryCalc: data.salaryCalc ?? null,
+    createdAt: ts, updatedAt: ts, sections, items,
+  };
+}
+
+export async function createBudget(data: BudgetBasics, preview?: ParsedPreview): Promise<FullBudget> {
+  return saveBudget(buildBudget(data, preview));
+}
+
+export async function duplicateBudget(b: FullBudget): Promise<FullBudget> {
+  const preview: ParsedPreview = {
+    sections: b.sections.map((s) => ({ key: s.key, items: b.items.filter((i) => i.sectionId === s.id).sort((x, y) => x.order - y.order).map((i) => ({ name: i.name, planned: i.planned, actual: i.actual, flagged: i.flagged })) })),
+  };
+  return createBudget({ name: `${b.name} (copy)`, type: b.type, month: b.month, year: b.year, notes: b.notes, givingPercent: b.givingPercent, salaryCalc: b.salaryCalc }, preview);
+}
+
+/** Restores a BudgetBro JSON backup (free). */
+export async function importBackup(data: unknown): Promise<FullBudget> {
+  const d = data as { app?: string; budget?: Budget; sections?: Section[]; items?: Item[] };
+  if (!d || d.app !== 'BudgetBro' || !d.budget || !Array.isArray(d.sections) || !Array.isArray(d.items)) throw new Error('This does not look like a BudgetBro backup file.');
+  if (!['personal', 'business', 'combined'].includes(d.budget.type)) throw new Error('This backup has an unknown budget type.');
+  const preview: ParsedPreview = {
+    sections: d.sections.map((s) => ({ key: s.key, items: d.items!.filter((i) => i.sectionId === s.id).map((i) => ({ name: i.name, planned: i.planned, actual: i.actual, flagged: i.flagged })) })),
+  };
+  const b = d.budget;
+  return createBudget({ name: b.name || 'Restored budget', type: b.type, month: b.month, year: b.year, notes: b.notes, givingPercent: b.givingPercent, salaryCalc: b.salaryCalc }, preview);
+}
+
+// ---------- goals ----------
+export async function listGoals() {
+  const { items, unreadable } = await listDecrypted<Goal>('goals');
+  return { goals: items.sort((a, b) => a.createdAt.localeCompare(b.createdAt)), unreadable };
+}
+export async function saveGoal(g: Goal): Promise<Goal> {
+  await put('goals', g.id, g);
+  return g;
+}
+export async function deleteGoal(id: string) {
+  await api(`/api/goals/${id}`, { method: 'DELETE' });
+}

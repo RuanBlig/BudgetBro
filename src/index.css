@@ -1,13 +1,31 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:ital,wght@0,300..900;1,300..900&family=JetBrains+Mono:ital,wght@0,100..800;1,100..800&display=swap');
-@import "tailwindcss";
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
 
-@theme {
-  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+@layer base {
+  body {
+    @apply text-ink font-sans antialiased;
+    /* Soft blue / lavender / blush wash, like frosted glass */
+    background-color: #EEF2FB;
+    background-image:
+      radial-gradient(60rem 40rem at 0% 0%, #CFE0FA 0%, transparent 60%),
+      radial-gradient(50rem 40rem at 100% 10%, #E2D8FA 0%, transparent 60%),
+      radial-gradient(50rem 40rem at 80% 100%, #F5DCEC 0%, transparent 60%),
+      radial-gradient(45rem 35rem at 10% 90%, #D3EEF8 0%, transparent 60%);
+    background-attachment: fixed;
+    min-height: 100vh;
+  }
+  input[type='number']::-webkit-inner-spin-button { -webkit-appearance: none; }
 }
 
-body {
-  background-color: #F4F2EE;
-  color: #1A1A1A;
-  font-family: var(--font-sans);
+@layer components {
+  .card { @apply bg-white/85 border border-white/70 rounded-2xl shadow-[0_8px_30px_-12px_rgba(90,100,170,0.18)] backdrop-blur; }
+  .input { @apply w-full rounded-xl border border-line bg-white px-3.5 py-2.5 text-sm outline-none transition focus:border-emerald focus:ring-2 focus:ring-emerald/20; }
+  .label { @apply mb-1.5 block text-xs font-semibold uppercase tracking-wide text-neutral-500; }
+  .btn { @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-50; }
+  .btn-primary { @apply btn bg-emerald text-white hover:bg-emerald-deep; }
+  .btn-dark { @apply btn bg-emerald-deep text-white hover:bg-black; }
+  .btn-ghost { @apply btn border border-line bg-white text-ink hover:bg-canvas; }
+  .btn-gold { @apply btn bg-gold text-emerald-deep hover:bg-gold-soft; }
+  .badge { @apply inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide; }
 }

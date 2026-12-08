@@ -1,855 +1,334 @@
-import express from "express";
-import path from "path";
-import crypto from "crypto";
-import jwt from "jsonwebtoken";
-import { createServer as createViteServer } from "vite";
-import { db } from "./src/server/db.js";
-import { extractFromPdf, categoriseTransactions, analyseBudget, parseOldBudget, extractPolicyFromDocument, analyseSinglePolicy, analysePolicyPortfolio } from "./src/server/gemini.js";
-import { User, Budget, Section, Item, Goal, Policy, BudgetType } from "./src/types.js";
+import 'dotenv/config';
+import path from 'node:path';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import express, { type Request, type Response, type NextFunction } from 'express';
+import multer from 'multer';
+import { initDb, storageInfo, find, filter, upsert, remove, removeWhere, newId, now, type UserRecord, type VaultRecord } from './src/server/db';
+import { hashPassword, verifyPassword, signToken, toPublic, requireAuth, sha256, safeEqualHex, isAuthKey, parseKdf, parseSealed, decoyKdf, type AuthedRequest } from './src/server/auth';
+import { sendMail, resetEmail } from './src/server/email';
+import { AiError, AiUnavailableError, aiConfigured, aiModel, categoriseTransactions, extractTransactions, parseOldBudget } from './src/server/gemini';
+import type { BudgetType, Transaction } from './src/lib/types';
+
+const PORT = Number(process.env.PORT || 3000);
+/** Parsing is free, but every parse costs us a Google AI call, so cap it per user per day. */
+const PARSES_PER_DAY = 5;
+const DAY = 24 * 60 * 60_000;
+const MAX_BUDGETS = 500;
+const MAX_GOALS = 200;
 
 const app = express();
-const PORT = 3000;
-const JWT_SECRET = process.env.JWT_SECRET || "budget_bro_super_secret";
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '6mb' }));
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024, files: 2 } });
 
-// Logger helper
-function logReq(req: express.Request, msg: string) {
-  console.log(`[${new Date().toISOString()}] ${req.method} ${req.url} - ${msg}`);
+// ---------- helpers ----------
+type Handler = (req: AuthedRequest, res: Response) => unknown | Promise<unknown>;
+const authed = (h: Handler) => [requireAuth, (req: Request, res: Response, next: NextFunction) => Promise.resolve(h(req as AuthedRequest, res)).catch(next)];
+const open = (h: (req: Request, res: Response) => unknown) => (req: Request, res: Response, next: NextFunction) => Promise.resolve(h(req, res)).catch(next);
+
+const str = (v: unknown, max = 200) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+const money = (v: unknown) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
+};
+const isType = (t: unknown): t is BudgetType => t === 'personal' || t === 'business' || t === 'combined';
+const normEmail = (e: unknown) => str(e, 254).toLowerCase();
+const validEmail = (e: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
+
+const isId = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f-]{36}$/i.test(v);
+
+/** Simple in-memory rate limit: at most `max` hits per `windowMs` for a key. */
+const hits = new Map<string, number[]>();
+function limited(key: string, max: number, windowMs: number): boolean {
+  const t = Date.now();
+  const recent = (hits.get(key) || []).filter((x) => t - x < windowMs);
+  recent.push(t);
+  hits.set(key, recent);
+  if (hits.size > 50_000) hits.clear();
+  return recent.length > max;
 }
 
-// Support raw PDF bodies
-app.use("/api/upload/extract", express.raw({ type: "application/pdf", limit: "10mb" }));
-
-// Standard body parsers
-app.use(express.json({ limit: "10mb" }));
-app.use(express.urlencoded({ extended: true, limit: "10mb" }));
-
-// JWT Authentication Middleware
-function authenticateToken(req: any, res: any, next: any) {
-  const authHeader = req.headers["authorization"];
-  const token = authHeader && authHeader.split(" ")[1];
-  
-  if (!token) {
-    return res.status(401).json({ error: "Access token required" });
-  }
-  
-  jwt.verify(token, JWT_SECRET, (err: any, user: any) => {
-    if (err) {
-      return res.status(403).json({ error: "Invalid or expired token" });
-    }
-    req.user = user;
-    next();
+/** Uploaded statements live only in memory: overwrite the bytes as soon as the request ends. */
+function wipeUploads(req: Request, res: Response, next: NextFunction) {
+  res.on('close', () => {
+    const all = [req.file, ...Object.values((req.files as Record<string, Express.Multer.File[]>) || {}).flat()];
+    for (const f of all) f?.buffer?.fill(0);
   });
+  next();
 }
 
-function hashPassword(password: string): string {
-  return crypto.createHash("sha256").update(password).digest("hex");
+function session(user: UserRecord) {
+  return { token: signToken(user.id, user.sessionVersion || 0), user: toPublic(user), wrappedKey: user.wrappedKey, kdf: user.kdf };
 }
 
-// ------------------------------------------------------------------
-// API ROUTES
-// ------------------------------------------------------------------
+// ---------- health ----------
+app.get('/api/health', (_req, res) => res.json({ ok: true, ai: aiConfigured(), aiModel: aiConfigured() ? aiModel() : null, storage: storageInfo(), encryption: 'zero-knowledge' }));
 
-// Health Check
-app.get("/api/health", (req, res) => {
-  res.json({ status: "healthy", time: new Date().toISOString() });
-});
+// ---------- auth (zero-knowledge) ----------
+// The browser turns the password into (a) an auth key, sent here and hashed again with scrypt, and
+// (b) an encryption key that never leaves the browser. So the server can check logins but can't read budgets.
 
-// Auth Routes
-app.post("/api/auth/signup", (req, res) => {
-  const { email, password, name } = req.body;
-  if (!email || !password || !name) {
-    return res.status(400).json({ error: "All fields are required" });
-  }
-  
-  const existingUser = db.getUserByEmail(email);
-  if (existingUser) {
-    return res.status(400).json({ error: "Email already registered" });
-  }
-  
-  const passwordHash = hashPassword(password);
-  const newUser: User = {
-    id: `usr_${Math.random().toString(36).substr(2, 9)}`,
-    email,
-    name,
-    phone: "",
-    isBusinessOwner: false,
-    wantsFinancialPlanning: false,
-    onboardingComplete: false,
-    passwordHash
+/** Step 1 of sign-in: the salt the browser needs to derive its keys. Unknown emails get a decoy. */
+app.post('/api/auth/prelogin', open((req, res) => {
+  const email = normEmail(req.body.email);
+  if (limited(`pre:${req.ip}`, 60, 15 * 60_000)) return res.status(429).json({ error: 'Too many attempts. Please wait a few minutes.' });
+  const user = find('users', (u) => u.email === email);
+  res.json({ kdf: user?.kdf || decoyKdf(email) });
+}));
+
+app.post('/api/auth/register', open((req, res) => {
+  const email = normEmail(req.body.email);
+  const firstName = str(req.body.firstName, 60);
+  if (limited(`reg:${req.ip}`, 10, 60 * 60_000)) return res.status(429).json({ error: 'Too many sign-ups from this connection. Please try again later.' });
+  if (!firstName) return res.status(400).json({ error: 'Please tell us your first name.' });
+  if (!validEmail(email)) return res.status(400).json({ error: 'Please enter a valid email address.' });
+  const kdf = parseKdf(req.body.kdf);
+  const wrappedKey = parseSealed(req.body.wrappedKey, 200);
+  if (!isAuthKey(req.body.authKey) || !kdf || !wrappedKey) return res.status(400).json({ error: 'Sign-up data was incomplete. Please refresh and try again.' });
+  if (find('users', (u) => u.email === email)) return res.status(409).json({ error: 'An account with this email already exists. Try signing in.' });
+  const user: UserRecord = {
+    id: newId(), email, passwordHash: hashPassword(req.body.authKey), kdf, wrappedKey, sessionVersion: 0,
+    firstName, lastName: str(req.body.lastName, 60), displayName: firstName, city: '', mobile: '',
+    isBusinessOwner: false, envestproOptIn: false, onboarded: false, createdAt: now(), reset: null,
   };
-  
-  db.createUser(newUser);
-  seedDemoPersonalBudget(newUser.id);
-  logReq(req, `User signed up: ${email}`);
-  
-  const token = jwt.sign({ id: newUser.id, email: newUser.email }, JWT_SECRET, { expiresIn: "30d" });
-  const { passwordHash: _, ...userWithoutPassword } = newUser as any;
-  res.json({ token, user: userWithoutPassword });
-});
+  upsert('users', user);
+  res.status(201).json(session(user));
+}));
 
-app.post("/api/auth/login", (req, res) => {
-  const { email, password } = req.body;
-  if (!email || !password) {
-    return res.status(400).json({ error: "Email and password are required" });
+app.post('/api/auth/login', open((req, res) => {
+  const email = normEmail(req.body.email);
+  if (limited(`login:${req.ip}:${email}`, 10, 15 * 60_000) || limited(`login-ip:${req.ip}`, 50, 15 * 60_000)) {
+    return res.status(429).json({ error: 'Too many sign-in attempts. Please wait 15 minutes and try again.' });
   }
-  
-  const user = db.getUserByEmail(email);
-  if (!user) {
-    return res.status(401).json({ error: "No account found with this email. Please sign up." });
+  const user = find('users', (u) => u.email === email);
+  if (!user || !isAuthKey(req.body.authKey) || !verifyPassword(req.body.authKey, user.passwordHash)) {
+    return res.status(401).json({ error: 'Incorrect email or password.' });
   }
-  
-  // Upgrade old auto-registered users who don't have passwordHash set
-  if (!user.passwordHash) {
-    const passwordHash = hashPassword(password);
-    db.updateUser(user.id, { passwordHash });
-    user.passwordHash = passwordHash;
-  } else {
-    const passwordHash = hashPassword(password);
-    if (user.passwordHash !== passwordHash) {
-      return res.status(401).json({ error: "Incorrect password. Please try again." });
-    }
+  res.json(session(user));
+}));
+
+app.get('/api/auth/me', ...authed((req, res) => res.json({ user: toPublic(req.user), kdf: req.user.kdf, wrappedKey: req.user.wrappedKey })));
+
+app.put('/api/auth/profile', ...authed((req, res) => {
+  const u = { ...req.user };
+  if (req.body.firstName !== undefined) u.firstName = str(req.body.firstName, 60) || u.firstName;
+  if (req.body.lastName !== undefined) u.lastName = str(req.body.lastName, 60);
+  if (req.body.displayName !== undefined) u.displayName = str(req.body.displayName, 60) || u.firstName;
+  if (req.body.city !== undefined) u.city = str(req.body.city, 80);
+  if (req.body.isBusinessOwner !== undefined) u.isBusinessOwner = Boolean(req.body.isBusinessOwner);
+  let newToken: string | undefined;
+  if (req.body.newAuthKey) {
+    // Password change: the browser re-encrypts the same data key under the new password, so nothing is lost.
+    if (!isAuthKey(req.body.currentAuthKey) || !verifyPassword(req.body.currentAuthKey, u.passwordHash)) return res.status(400).json({ error: 'Your current password is incorrect.' });
+    const kdf = parseKdf(req.body.kdf);
+    const wrappedKey = parseSealed(req.body.wrappedKey, 200);
+    if (!isAuthKey(req.body.newAuthKey) || !kdf || !wrappedKey) return res.status(400).json({ error: 'Password change data was incomplete. Please try again.' });
+    Object.assign(u, { passwordHash: hashPassword(req.body.newAuthKey), kdf, wrappedKey, sessionVersion: (u.sessionVersion || 0) + 1 });
+    newToken = signToken(u.id, u.sessionVersion!);
   }
-  
-  const token = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: "30d" });
-  const { passwordHash: _, ...userWithoutPassword } = user as any;
-  res.json({ token, user: userWithoutPassword });
-});
+  upsert('users', u);
+  res.json({ user: toPublic(u), token: newToken });
+}));
 
-app.post("/api/auth/reset-password", (req, res) => {
-  const { email, name, newPassword } = req.body;
-  if (!email || !name || !newPassword) {
-    return res.status(400).json({ error: "Email, Associated Name, and New Password are required" });
+app.delete('/api/auth/account', ...authed((req, res) => {
+  if (!isAuthKey(req.body.authKey) || !verifyPassword(req.body.authKey, req.user.passwordHash)) return res.status(400).json({ error: 'Your password is incorrect.' });
+  const id = req.user.id;
+  removeWhere('budgets', (b) => b.userId === id);
+  removeWhere('goals', (g) => g.userId === id);
+  removeWhere('payments', (p) => p.userId === id);
+  remove('users', id);
+  res.json({ ok: true });
+}));
+
+app.post('/api/auth/onboarding', ...authed((req, res) => {
+  const mobile = str(req.body.mobile, 20).replace(/\s/g, '');
+  if (!/^(\+27|0)[6-8]\d{8}$/.test(mobile)) return res.status(400).json({ error: 'Please enter a valid South African mobile number, e.g. 082 123 4567.' });
+  const u: UserRecord = { ...req.user, mobile, isBusinessOwner: Boolean(req.body.isBusinessOwner), envestproOptIn: false, onboarded: true };
+  upsert('users', u);
+  res.json({ user: toPublic(u) });
+}));
+
+// Password reset. Responds the same way whether or not the email exists.
+const resetRequests = new Map<string, number[]>();
+app.post('/api/auth/forgot-password', open(async (req, res) => {
+  const email = normEmail(req.body.email);
+  const generic = { ok: true, message: 'If an account exists for that email, we have sent a reset link and code.' };
+  if (!validEmail(email)) return res.status(400).json({ error: 'Please enter a valid email address.' });
+  const key = `${email}|${req.ip}`;
+  const recent = (resetRequests.get(key) || []).filter((t) => Date.now() - t < 15 * 60_000);
+  if (recent.length >= 3) return res.status(429).json({ error: 'Too many reset requests. Please wait 15 minutes and try again.' });
+  resetRequests.set(key, [...recent, Date.now()]);
+
+  const user = find('users', (u) => u.email === email);
+  if (!user) return res.json(generic);
+  const token = crypto.randomBytes(32).toString('hex');
+  const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
+  upsert('users', { ...user, reset: { tokenHash: sha256(token), codeHash: sha256(`${user.id}:${code}`), expires: Date.now() + 30 * 60_000, attempts: 0 } });
+  const base = (process.env.APP_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
+  const link = `${base}/?resetToken=${token}&email=${encodeURIComponent(email)}`;
+  try {
+    await sendMail({ to: email, ...resetEmail({ name: user.firstName, link, code }) });
+  } catch (err) {
+    console.error('[email] reset email failed:', (err as Error).message);
+    return res.status(502).json({ error: 'We could not send the email right now. Please try again in a few minutes.' });
   }
+  res.json(generic);
+}));
 
-  const user = db.getUserByEmail(email);
-  if (!user) {
-    return res.status(404).json({ error: "No user found with this email address" });
+app.post('/api/auth/reset-password', open((req, res) => {
+  const email = normEmail(req.body.email);
+  const token = str(req.body.token, 200);
+  const code = str(req.body.code, 10);
+  const user = find('users', (u) => u.email === email);
+  const fail = (msg = 'That reset link or code is invalid or has expired. Please request a new one.') => res.status(400).json({ error: msg });
+  if (!user || !user.reset) return fail();
+  const r = user.reset;
+  if (Date.now() > r.expires) {
+    upsert('users', { ...user, reset: null });
+    return fail();
   }
-
-  if (user.name.toLowerCase().trim() !== name.toLowerCase().trim()) {
-    return res.status(400).json({ error: "The name provided does not match our records for this email" });
+  if (r.attempts >= 5) return fail('Too many incorrect attempts. Please request a new reset email.');
+  const ok = token ? safeEqualHex(sha256(token), r.tokenHash) : /^\d{6}$/.test(code) && safeEqualHex(sha256(`${user.id}:${code}`), r.codeHash);
+  if (!ok) {
+    upsert('users', { ...user, reset: { ...r, attempts: r.attempts + 1 } });
+    return fail(r.attempts + 1 >= 5 ? 'Too many incorrect attempts. Please request a new reset email.' : 'That code is incorrect. Please check your email and try again.');
   }
+  const kdf = parseKdf(req.body.kdf);
+  const wrappedKey = parseSealed(req.body.wrappedKey, 200);
+  if (!isAuthKey(req.body.authKey) || !kdf || !wrappedKey) return res.status(400).json({ error: 'Reset data was incomplete. Please try again.' });
+  // Zero-knowledge: old budgets were locked with the old password and can never be opened again, so they're removed.
+  removeWhere('budgets', (b) => b.userId === user.id);
+  removeWhere('goals', (g) => g.userId === user.id);
+  const updated: UserRecord = { ...user, passwordHash: hashPassword(req.body.authKey), kdf, wrappedKey, sessionVersion: (user.sessionVersion || 0) + 1, reset: null };
+  upsert('users', updated);
+  res.json(session(updated));
+}));
 
-  const passwordHash = hashPassword(newPassword);
-  db.updateUser(user.id, { passwordHash });
-
-  logReq(req, `User reset password: ${email}`);
-  res.json({ success: true, message: "Password reset successfully!" });
-});
-
-app.get("/api/auth/me", authenticateToken, (req: any, res) => {
-  const user = db.getUserById(req.user.id);
-  if (!user) {
-    return res.status(404).json({ error: "User not found" });
-  }
-  const { passwordHash: _, ...userWithoutPassword } = user as any;
-  res.json(userWithoutPassword);
-});
-
-app.put("/api/auth/onboarding", authenticateToken, (req: any, res) => {
-  const { phone, isBusinessOwner, wantsFinancialPlanning } = req.body;
-  
-  const updated = db.updateUser(req.user.id, {
-    phone: phone || "",
-    isBusinessOwner: !!isBusinessOwner,
-    wantsFinancialPlanning: !!wantsFinancialPlanning,
-    onboardingComplete: true
-  });
-  
-  if (!updated) {
-    return res.status(404).json({ error: "User not found" });
-  }
-  
-  logReq(req, `User completed onboarding: ${updated.email}`);
-  const { passwordHash: _, ...userWithoutPassword } = updated as any;
-  res.json(userWithoutPassword);
-});
-
-app.put("/api/auth/profile", authenticateToken, (req: any, res) => {
-  const { name, firstName, lastName, displayName, city, newPassword, currentPassword } = req.body;
-  const user = db.getUserById(req.user.id);
-  if (!user) {
-    return res.status(404).json({ error: "User not found" });
-  }
-
-  const updates: any = {};
-  if (firstName !== undefined) updates.firstName = String(firstName).trim();
-  if (lastName !== undefined) updates.lastName = String(lastName).trim();
-  if (city !== undefined) updates.city = String(city).trim();
-  if (displayName !== undefined && String(displayName).trim()) {
-    updates.displayName = String(displayName).trim();
-    updates.name = String(displayName).trim();
-  } else if (name && typeof name === "string" && name.trim()) {
-    updates.name = name.trim();
-    updates.displayName = name.trim();
-  } else if (updates.firstName || updates.lastName) {
-    updates.name = `${updates.firstName || ''} ${updates.lastName || ''}`.trim();
-    updates.displayName = updates.name;
-  }
-
-  if (newPassword && typeof newPassword === "string" && newPassword.trim()) {
-    if (newPassword.trim().length < 4) {
-      return res.status(400).json({ error: "New password must be at least 4 characters" });
-    }
-    if (currentPassword && hashPassword(currentPassword) !== user.passwordHash) {
-      return res.status(400).json({ error: "Current password is incorrect" });
-    }
-    updates.passwordHash = hashPassword(newPassword.trim());
-  }
-
-  if (Object.keys(updates).length === 0) {
-    return res.status(400).json({ error: "No changes provided" });
-  }
-
-  const updated = db.updateUser(req.user.id, updates);
-  if (!updated) {
-    return res.status(500).json({ error: "Failed to update profile" });
-  }
-
-  logReq(req, `User updated profile: ${updated.email}`);
-  const { passwordHash: _, ...userWithoutPassword } = updated as any;
-  res.json(userWithoutPassword);
-});
-
-// Upgrade Account to Business Plan (R249/mo)
-app.post("/api/auth/upgrade-business", authenticateToken, (req: any, res) => {
-  const updated = db.updateUser(req.user.id, {
-    isBusinessOwner: true
-  });
-  if (!updated) {
-    return res.status(404).json({ error: "User not found" });
-  }
-  logReq(req, `User upgraded to Business Plan (R249/mo): ${updated.email}`);
-  const { passwordHash: _, ...userWithoutPassword } = updated as any;
-  res.json({ success: true, user: userWithoutPassword });
-});
-
-// Debt Consolidation Lead Route
-app.post("/api/debt-consolidation-lead", authenticateToken, (req: any, res) => {
-  const { name, phone, email, preferredTime, totalDebt, dtiRatio, notes, budgetId } = req.body;
-  if (!phone || !phone.trim()) {
-    return res.status(400).json({ error: "Phone number is required" });
-  }
-
-  logReq(req, `Debt consolidation lead submitted by ${name || req.user.email} (Phone: ${phone})`);
-  
-  res.json({
-    success: true,
-    message: "Thank you! A debt consolidation specialist will contact you shortly to review your options."
-  });
-});
-
-// Envestpro Financial Planning Lead Route
-app.post("/api/envestpro-lead", authenticateToken, (req: any, res) => {
-  const { name, firstName, surname, city, phone, email, preferredTime, services, notes } = req.body;
-  if (!phone || !phone.trim()) {
-    return res.status(400).json({ error: "Phone number is required" });
-  }
-
-  logReq(req, `Envestpro lead submitted by ${name || firstName || req.user.email} in ${city || 'N/A'} (Phone: ${phone}, Services: ${Array.isArray(services) ? services.join(', ') : services || 'General Financial Planning'})`);
-  
-  res.json({
-    success: true,
-    message: "Thank you! An Envestpro financial planning specialist will contact you shortly."
-  });
-});
-
-// Helper to seed 1 Demo Personal Budget for new accounts or empty accounts
-function seedDemoPersonalBudget(userId: string) {
-  const currentDate = new Date();
-  const currentMonthStr = currentDate.toLocaleString('default', { month: 'long' });
-  const currentYear = currentDate.getFullYear();
-  
-  const demoBudget: Budget = {
-    id: `bud_demo_${Math.random().toString(36).substr(2, 9)}`,
-    userId,
-    name: "Demo Personal Budget",
-    month: currentMonthStr,
-    year: currentYear,
-    budgetType: "personal",
-    createdAt: new Date().toISOString()
-  };
-  
-  db.createBudget(demoBudget);
-
-  const sections = db.getSectionsByBudgetId(demoBudget.id);
-  const sampleItems: Item[] = [];
-
-  sections.forEach(sec => {
-    const lower = sec.title.toLowerCase();
-    if (lower.includes('income')) {
-      sampleItems.push({
-        id: `item_${Math.random().toString(36).substr(2, 9)}`,
-        sectionId: sec.id,
-        budgetId: demoBudget.id,
-        label: "Primary Salary",
-        amount: 35000,
-        tag: "Actual",
-        category: "General",
-        sortOrder: 0,
-        flagged: false,
-        active: true
-      });
-    } else if (lower.includes('housing') || lower.includes('home')) {
-      sampleItems.push(
-        {
-          id: `item_${Math.random().toString(36).substr(2, 9)}`,
-          sectionId: sec.id,
-          budgetId: demoBudget.id,
-          label: "Rent / Mortgage",
-          amount: 10500,
-          tag: "Planned",
-          category: "General",
-          sortOrder: 0,
-          flagged: false,
-          active: true
-        },
-        {
-          id: `item_${Math.random().toString(36).substr(2, 9)}`,
-          sectionId: sec.id,
-          budgetId: demoBudget.id,
-          label: "Electricity & Water",
-          amount: 2200,
-          tag: "Planned",
-          category: "General",
-          sortOrder: 1,
-          flagged: false,
-          active: true
-        }
-      );
-    } else if (lower.includes('food') || lower.includes('living')) {
-      sampleItems.push({
-        id: `item_${Math.random().toString(36).substr(2, 9)}`,
-        sectionId: sec.id,
-        budgetId: demoBudget.id,
-        label: "Groceries & Household",
-        amount: 4500,
-        tag: "Planned",
-        category: "General",
-        sortOrder: 0,
-        flagged: false,
-        active: true
-      });
-    } else if (lower.includes('transport') || lower.includes('car')) {
-      sampleItems.push({
-        id: `item_${Math.random().toString(36).substr(2, 9)}`,
-        sectionId: sec.id,
-        budgetId: demoBudget.id,
-        label: "Vehicle & Transport",
-        amount: 2800,
-        tag: "Planned",
-        category: "General",
-        sortOrder: 0,
-        flagged: false,
-        active: true
-      });
-    } else if (lower.includes('debt') || lower.includes('obligation')) {
-      sampleItems.push({
-        id: `item_${Math.random().toString(36).substr(2, 9)}`,
-        sectionId: sec.id,
-        budgetId: demoBudget.id,
-        label: "Credit Card / Loan",
-        amount: 1800,
-        tag: "Planned",
-        category: "General",
-        sortOrder: 0,
-        flagged: false,
-        active: true
-      });
-    } else if (lower.includes('saving') || lower.includes('invest')) {
-      sampleItems.push({
-        id: `item_${Math.random().toString(36).substr(2, 9)}`,
-        sectionId: sec.id,
-        budgetId: demoBudget.id,
-        label: "Emergency Savings",
-        amount: 3000,
-        tag: "Planned",
-        category: "General",
-        sortOrder: 0,
-        flagged: false,
-        active: true
-      });
-    }
-  });
-
-  if (sampleItems.length > 0) {
-    db.saveItemsBatch(sampleItems);
-  }
-
-  return demoBudget;
-}
-
-// Budget Routes
-app.get("/api/budgets", authenticateToken, (req: any, res) => {
-  let budgets = db.getBudgetsByUserId(req.user.id);
-  if (budgets.length === 0) {
-    seedDemoPersonalBudget(req.user.id);
-    budgets = db.getBudgetsByUserId(req.user.id);
-  }
-  res.json(budgets);
-});
-
-app.get("/api/budgets/:id", authenticateToken, (req: any, res) => {
-  const budget = db.getBudgetById(req.params.id);
-  if (!budget || budget.userId !== req.user.id) {
-    return res.status(404).json({ error: "Budget not found" });
-  }
-  
-  const sections = db.getSectionsByBudgetId(budget.id);
-  const items = db.getItemsByBudgetId(budget.id);
-  
-  res.json({
-    ...budget,
-    sections: sections.map(sec => ({
-      ...sec,
-      items: items.filter(item => item.sectionId === sec.id)
-    }))
-  });
-});
-
-app.post("/api/budgets", authenticateToken, (req: any, res) => {
-  const { name, month, year, budgetType } = req.body;
-  if (!name || !month || !year || !budgetType) {
-    return res.status(400).json({ error: "Name, month, year, and budgetType are required" });
-  }
-  
-  const newBudget: Budget = {
-    id: `bud_${Math.random().toString(36).substr(2, 9)}`,
-    userId: req.user.id,
-    name,
-    month,
-    year: parseInt(year),
-    budgetType: budgetType as BudgetType,
-    createdAt: new Date().toISOString()
-  };
-  
-  db.createBudget(newBudget);
-  logReq(req, `Created budget ${newBudget.name} (${budgetType})`);
-  
-  // Return the newly created budget with sections
-  const sections = db.getSectionsByBudgetId(newBudget.id);
-  res.json({
-    ...newBudget,
-    sections: sections.map(sec => ({ ...sec, items: [] }))
-  });
-});
-
-app.put("/api/budgets/:id", authenticateToken, (req: any, res) => {
-  const budget = db.getBudgetById(req.params.id);
-  if (!budget || budget.userId !== req.user.id) {
-    return res.status(404).json({ error: "Budget not found" });
-  }
-  
-  const { name, notes, description, businessName, personalName, tithePercent } = req.body;
-  if (name === undefined && notes === undefined && description === undefined && businessName === undefined && personalName === undefined && tithePercent === undefined) {
-    return res.status(400).json({ error: "No update fields provided" });
-  }
-  
-  const updates: any = {};
-  if (name !== undefined) updates.name = name;
-  if (notes !== undefined) updates.notes = notes;
-  if (description !== undefined) updates.description = description;
-  if (businessName !== undefined) updates.businessName = businessName;
-  if (personalName !== undefined) updates.personalName = personalName;
-  if (tithePercent !== undefined) updates.tithePercent = tithePercent;
-  
-  const updated = db.updateBudget(budget.id, updates);
-  logReq(req, `Updated budget ${budget.id} to ${JSON.stringify(updates)}`);
-  res.json(updated);
-});
-
-app.delete("/api/budgets/:id", authenticateToken, (req: any, res) => {
-  const budget = db.getBudgetById(req.params.id);
-  if (!budget || budget.userId !== req.user.id) {
-    return res.status(404).json({ error: "Budget not found" });
-  }
-  
-  db.deleteBudget(budget.id);
-  logReq(req, `Deleted budget: ${budget.id}`);
-  res.json({ success: true });
-});
-
-// Update or Batch Save Budget Items
-app.post("/api/budgets/:id/items", authenticateToken, (req: any, res) => {
-  const budget = db.getBudgetById(req.params.id);
-  if (!budget || budget.userId !== req.user.id) {
-    return res.status(404).json({ error: "Budget not found" });
-  }
-  
-  const { items } = req.body;
-  if (!Array.isArray(items)) {
-    return res.status(400).json({ error: "Items array is required" });
-  }
-  
-  const validatedItems: Item[] = items.map((item: any, idx: number) => ({
-    id: item.id || `item_${Math.random().toString(36).substr(2, 9)}`,
-    sectionId: item.sectionId,
-    budgetId: budget.id,
-    label: item.label,
-    amount: parseFloat(item.amount) || 0,
-    tag: item.tag || "Planned",
-    category: item.category || "General",
-    sortOrder: typeof item.sortOrder === "number" ? item.sortOrder : idx,
-    flagged: item.flagged === true,
-    active: item.active !== false
+// ---------- encrypted budgets & goals ----------
+// The server stores sealed blobs and can't read them. The browser encrypts before saving and decrypts after loading.
+function vaultRoutes(collection: 'budgets' | 'goals', max: number) {
+  const list = (userId: string) => filter(collection, (r) => r.userId === userId);
+  app.get(`/api/${collection}`, ...authed((req, res) => {
+    res.json({ records: list(req.user.id).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) });
   }));
-  
-  db.replaceItemsForBudget(budget.id, validatedItems);
-  res.json({ success: true, items: validatedItems });
-});
+  app.get(`/api/${collection}/:id`, ...authed((req, res) => {
+    const r = find(collection, (x) => x.id === req.params.id && x.userId === req.user.id);
+    if (!r) return res.status(404).json({ error: 'Not found.' });
+    res.json({ record: r });
+  }));
+  /** Create or replace (the id is chosen by the browser). */
+  app.put(`/api/${collection}/:id`, ...authed((req, res) => {
+    if (!isId(req.params.id)) return res.status(400).json({ error: 'Invalid id.' });
+    const sealed = parseSealed(req.body);
+    if (!sealed) return res.status(400).json({ error: 'Encrypted data was missing or too large.' });
+    const existing = find(collection, (x) => x.id === req.params.id);
+    if (existing && existing.userId !== req.user.id) return res.status(404).json({ error: 'Not found.' });
+    if (!existing && list(req.user.id).length >= max) return res.status(400).json({ error: `You've reached the limit of ${max}. Delete some old ones first.` });
+    const ts = now();
+    const record: VaultRecord = { id: req.params.id, userId: req.user.id, ...sealed, createdAt: existing?.createdAt || ts, updatedAt: ts };
+    upsert(collection, record);
+    res.json({ ok: true, updatedAt: ts });
+  }));
+  app.delete(`/api/${collection}/:id`, ...authed((req, res) => {
+    const r = find(collection, (x) => x.id === req.params.id && x.userId === req.user.id);
+    if (!r) return res.status(404).json({ error: 'Not found.' });
+    remove(collection, r.id);
+    res.json({ ok: true });
+  }));
+}
+vaultRoutes('budgets', MAX_BUDGETS);
+vaultRoutes('goals', MAX_GOALS);
 
-// Delete an Item directly
-app.delete("/api/items/:id", authenticateToken, (req: any, res) => {
-  // Simple check
-  db.deleteItem(req.params.id);
-  res.json({ success: true });
-});
-
-// AI Upload & Statement Processing
-app.post("/api/upload/extract", authenticateToken, async (req: any, res) => {
-  try {
-    let buffer: Buffer;
-    if (Buffer.isBuffer(req.body)) {
-      buffer = req.body;
-    } else if (req.body && typeof req.body.file === "string") {
-      const base64Data = req.body.file.replace(/^data:application\/pdf;base64,/, "");
-      buffer = Buffer.from(base64Data, "base64");
-    } else {
-      return res.status(400).json({ error: "Please upload PDF raw binary or base64 JSON." });
-    }
-    
-    logReq(req, `Extracting text from bank statement (buffer size: ${buffer.length} bytes)`);
-    const extraction = await extractFromPdf(buffer);
-    res.json(extraction);
-  } catch (err: any) {
-    console.error("Extraction failed:", err);
-    res.status(500).json({ error: err.message || "Failed to parse bank statement PDF" });
-  }
-});
-
-app.post("/api/upload/parse-old-budget", authenticateToken, async (req: any, res) => {
-  try {
-    const { file, fileType, budgetType } = req.body;
-    if (!file || !fileType || !budgetType) {
-      return res.status(400).json({ error: "file, fileType and budgetType are required" });
-    }
-    
-    const base64Data = file.replace(/^data:.*;base64,/, "");
-    const buffer = Buffer.from(base64Data, "base64");
-    
-    logReq(req, `Parsing old budget document (mime: ${fileType}, size: ${buffer.length} bytes)`);
-    const result = await parseOldBudget(buffer, fileType, budgetType as BudgetType);
-    res.json(result);
-  } catch (err: any) {
-    console.error("Old budget parsing failed:", err);
-    res.status(500).json({ error: err.message || "Failed to parse old budget document" });
-  }
-});
-
-app.post("/api/upload/categorise", authenticateToken, async (req: any, res) => {
-  try {
-    const { transactions, budgetType, period } = req.body;
-    if (!transactions || !budgetType || !period) {
-      return res.status(400).json({ error: "transactions, budgetType and period are required" });
-    }
-    
-    logReq(req, `Categorising ${transactions.length} transactions as ${budgetType} for ${period}`);
-    const result = await categoriseTransactions(transactions, budgetType, period);
-    res.json(result);
-  } catch (err: any) {
-    console.error("Categorisation failed:", err);
-    res.status(500).json({ error: err.message || "Failed to categorise transactions." });
-  }
-});
-
-// AI Budget Analysis
-app.post("/api/budgets/:id/analyse", authenticateToken, async (req: any, res) => {
-  try {
-    const budget = db.getBudgetById(req.params.id);
-    if (!budget || budget.userId !== req.user.id) {
-      return res.status(404).json({ error: "Budget not found" });
-    }
-    
-    const sections = db.getSectionsByBudgetId(budget.id);
-    const items = db.getItemsByBudgetId(budget.id);
-    
-    const sectionsWithItems = sections.map(sec => ({
-      title: sec.title,
-      items: items.filter(i => i.sectionId === sec.id)
-    }));
-    
-    logReq(req, `Analysing budget: ${budget.name}`);
-    const analysis = await analyseBudget(budget.name, budget.budgetType, sectionsWithItems);
-    res.json(analysis);
-  } catch (err: any) {
-    console.error("Analysis failed:", err);
-    res.status(500).json({ error: err.message || "Failed to analyze budget." });
-  }
-});
-
-// Goals Routes
-app.get("/api/goals", authenticateToken, (req: any, res) => {
-  const goals = db.getGoalsByUserId(req.user.id);
-  res.json(goals);
-});
-
-app.post("/api/goals", authenticateToken, (req: any, res) => {
-  const { title, targetAmount, currentAmount, targetDate } = req.body;
-  if (!title || !targetAmount) {
-    return res.status(400).json({ error: "Title and targetAmount are required" });
-  }
-  
-  const newGoal: Goal = {
-    id: `goal_${Math.random().toString(36).substr(2, 9)}`,
-    userId: req.user.id,
-    title,
-    targetAmount: parseFloat(targetAmount),
-    currentAmount: parseFloat(currentAmount) || 0,
-    targetDate: targetDate || "",
-    createdAt: new Date().toISOString()
-  };
-  
-  db.createGoal(newGoal);
-  logReq(req, `Goal created: ${title}`);
-  res.json(newGoal);
-});
-
-app.put("/api/goals/:id", authenticateToken, (req: any, res) => {
-  const { title, targetAmount, currentAmount, targetDate } = req.body;
-  
-  const updates: Partial<Goal> = {};
-  if (title !== undefined) updates.title = title;
-  if (targetAmount !== undefined) updates.targetAmount = parseFloat(targetAmount);
-  if (currentAmount !== undefined) updates.currentAmount = parseFloat(currentAmount);
-  if (targetDate !== undefined) updates.targetDate = targetDate;
-  
-  const updated = db.updateGoal(req.params.id, updates);
-  if (!updated) {
-    return res.status(404).json({ error: "Goal not found" });
-  }
-  
-  res.json(updated);
-});
-
-app.delete("/api/goals/:id", authenticateToken, (req: any, res) => {
-  const success = db.deleteGoal(req.params.id);
-  if (!success) {
-    return res.status(404).json({ error: "Goal not found" });
-  }
-  res.json({ success: true });
-});
-
-// ------------------------------------------------------------------
-// POLICIES ROUTES
-// ------------------------------------------------------------------
-
-// Get all policies for current user
-app.get("/api/policies", authenticateToken, (req: any, res) => {
-  const policies = db.getPoliciesByUserId(req.user.id);
-  res.json(policies);
-});
-
-// Create new policy
-app.post("/api/policies", authenticateToken, (req: any, res) => {
-  const {
-    name,
-    category,
-    provider,
-    policyNumber,
-    premiumAmount,
-    coverAmount,
-    startDate,
-    renewalDate,
-    beneficiaries,
-    notes,
-    fileName,
-    fileType,
-    fileData,
-    aiAnalysis
-  } = req.body;
-
-  if (!name || !provider) {
-    return res.status(400).json({ error: "Policy name and provider are required" });
-  }
-
-  const newPolicy: Policy = {
-    id: `pol_${Math.random().toString(36).substr(2, 9)}`,
-    userId: req.user.id,
-    name: name.trim(),
-    category: category || "Other",
-    provider: provider.trim(),
-    policyNumber: policyNumber ? policyNumber.trim() : "UNASSIGNED",
-    premiumAmount: typeof premiumAmount === "number" ? premiumAmount : (parseFloat(premiumAmount) || 0),
-    coverAmount: typeof coverAmount === "number" ? coverAmount : (parseFloat(coverAmount) || 0),
-    startDate: startDate || new Date().toISOString().split("T")[0],
-    renewalDate: renewalDate || "",
-    beneficiaries: beneficiaries || "",
-    notes: notes || "",
-    fileName: fileName || "",
-    fileType: fileType || "",
-    fileData: fileData || "",
-    aiAnalysis: aiAnalysis || undefined,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString()
-  };
-
-  db.createPolicy(newPolicy);
-  logReq(req, `Policy created: ${newPolicy.name} (${newPolicy.provider})`);
-  res.json(newPolicy);
-});
-
-// Update policy
-app.put("/api/policies/:id", authenticateToken, (req: any, res) => {
-  const existing = db.getPolicyById(req.params.id);
-  if (!existing || existing.userId !== req.user.id) {
-    return res.status(404).json({ error: "Policy not found or unauthorized" });
-  }
-
-  const {
-    name,
-    category,
-    provider,
-    policyNumber,
-    premiumAmount,
-    coverAmount,
-    startDate,
-    renewalDate,
-    beneficiaries,
-    notes,
-    fileName,
-    fileType,
-    fileData,
-    aiAnalysis
-  } = req.body;
-
-  const updates: Partial<Policy> = {};
-  if (name !== undefined) updates.name = name.trim();
-  if (category !== undefined) updates.category = category;
-  if (provider !== undefined) updates.provider = provider.trim();
-  if (policyNumber !== undefined) updates.policyNumber = policyNumber.trim();
-  if (premiumAmount !== undefined) updates.premiumAmount = typeof premiumAmount === "number" ? premiumAmount : parseFloat(premiumAmount) || 0;
-  if (coverAmount !== undefined) updates.coverAmount = typeof coverAmount === "number" ? coverAmount : parseFloat(coverAmount) || 0;
-  if (startDate !== undefined) updates.startDate = startDate;
-  if (renewalDate !== undefined) updates.renewalDate = renewalDate;
-  if (beneficiaries !== undefined) updates.beneficiaries = beneficiaries;
-  if (notes !== undefined) updates.notes = notes;
-  if (fileName !== undefined) updates.fileName = fileName;
-  if (fileType !== undefined) updates.fileType = fileType;
-  if (fileData !== undefined) updates.fileData = fileData;
-  if (aiAnalysis !== undefined) updates.aiAnalysis = aiAnalysis;
-
-  const updated = db.updatePolicy(req.params.id, updates);
-  res.json(updated);
-});
-
-// Delete policy
-app.delete("/api/policies/:id", authenticateToken, (req: any, res) => {
-  const existing = db.getPolicyById(req.params.id);
-  if (!existing || existing.userId !== req.user.id) {
-    return res.status(404).json({ error: "Policy not found or unauthorized" });
-  }
-
-  const success = db.deletePolicy(req.params.id);
-  if (!success) {
-    return res.status(404).json({ error: "Policy could not be deleted" });
-  }
-  logReq(req, `Policy deleted: ${req.params.id}`);
-  res.json({ success: true });
-});
-
-// Extract metadata from uploaded policy document
-app.post("/api/policies/extract-upload", authenticateToken, async (req: any, res) => {
-  try {
-    const { fileData, fileMimeType, fileName } = req.body;
-    if (!fileData) {
-      return res.status(400).json({ error: "File data is required" });
-    }
-
-    // Clean base64 string if data URL prefix is included
-    const cleanBase64 = fileData.replace(/^data:[^;]+;base64,/, "");
-    const fileBuffer = Buffer.from(cleanBase64, "base64");
-    const mime = fileMimeType || "application/pdf";
-
-    logReq(req, `Extracting policy document: ${fileName || "unnamed document"}`);
-    const extractedData = await extractPolicyFromDocument(fileBuffer, mime, fileName);
-    res.json(extractedData);
-  } catch (err: any) {
-    console.error("Policy extraction failed:", err);
-    res.status(500).json({ error: err.message || "Failed to extract policy data with AI" });
-  }
-});
-
-// Analyze single policy
-app.post("/api/policies/:id/analyze", authenticateToken, async (req: any, res) => {
-  try {
-    const policy = db.getPolicyById(req.params.id);
-    if (!policy || policy.userId !== req.user.id) {
-      return res.status(404).json({ error: "Policy not found" });
-    }
-
-    logReq(req, `Analyzing policy: ${policy.name} (${policy.provider})`);
-    const analysis = await analyseSinglePolicy(policy);
-    
-    // Save the analysis on the policy
-    const updated = db.updatePolicy(policy.id, { aiAnalysis: analysis });
-    res.json({ policy: updated, analysis });
-  } catch (err: any) {
-    console.error("Policy analysis failed:", err);
-    res.status(500).json({ error: err.message || "Failed to analyze policy" });
-  }
-});
-
-// Analyze full policy portfolio
-app.post("/api/policies/analyze-portfolio", authenticateToken, async (req: any, res) => {
-  try {
-    const user = db.getUserById(req.user.id);
-    if (!user) {
-      return res.status(404).json({ error: "User not found" });
-    }
-
-    const policies = db.getPoliciesByUserId(req.user.id);
-    if (policies.length === 0) {
-      return res.status(400).json({ error: "No policies found to analyze. Please add or upload at least one policy first." });
-    }
-
-    logReq(req, `Analyzing portfolio of ${policies.length} policies for ${user.email}`);
-    const portfolioAnalysis = await analysePolicyPortfolio(policies, user);
-    res.json(portfolioAnalysis);
-  } catch (err: any) {
-    console.error("Portfolio analysis failed:", err);
-    res.status(500).json({ error: err.message || "Failed to analyze policy portfolio" });
-  }
-});
-
-// ------------------------------------------------------------------
-// FRONTEND MIDDLEWARE & FALLBACKS
-// ------------------------------------------------------------------
-
-async function startServer() {
-  // Hydrate local cache from Firestore on boot
-  await db.loadFromFirestore();
-
-  if (process.env.NODE_ENV !== "production") {
-    console.log("Starting server in development mode with Vite...");
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa"
-    });
-    app.use(vite.middlewares);
-  } else {
-    console.log("Starting server in production mode...");
-    const distPath = path.join(process.cwd(), "dist");
-    app.use(express.static(distPath));
-    app.get("*", (req, res) => {
-      res.sendFile(path.join(distPath, "index.html"));
-    });
-  }
-
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`BudgetBro server running at http://0.0.0.0:${PORT}`);
-  });
+// ---------- document parsing (free) ----------
+function parseLimitHit(req: AuthedRequest, res: Response): boolean {
+  if (!limited(`parse:${req.user.id}`, PARSES_PER_DAY, DAY)) return false;
+  res.status(429).json({ error: `You've used your ${PARSES_PER_DAY} free document parses for today. Please try again tomorrow.` });
+  return true;
 }
 
-startServer().catch(err => {
-  console.error("Failed to start BudgetBro server:", err);
+app.post('/api/upload/extract', requireAuth, wipeUploads, upload.fields([{ name: 'personal', maxCount: 1 }, { name: 'business', maxCount: 1 }]), open(async (req, res) => {
+  const r = req as AuthedRequest;
+  if (!aiConfigured()) return res.status(503).json({ error: 'Document parsing is not available yet. Please try again later.' });
+  if (parseLimitHit(r, res)) return;
+  const files = req.files as Record<string, Express.Multer.File[]> | undefined;
+  const personal = files?.personal?.[0];
+  const business = files?.business?.[0];
+  if (!personal && !business) return res.status(400).json({ error: 'Please upload at least one bank statement PDF.' });
+  for (const f of [personal, business]) if (f && f.mimetype !== 'application/pdf') return res.status(400).json({ error: 'Bank statements must be PDF files.' });
+  const transactions: Transaction[] = [];
+  if (personal) transactions.push(...(await extractTransactions(personal.buffer, 'personal')));
+  if (business) transactions.push(...(await extractTransactions(business.buffer, 'business')));
+  res.json({ transactions });
+}));
+
+app.post('/api/upload/categorise', ...authed(async (req, res) => {
+  // Re-running with new dates is common, so this gets its own, more generous limit.
+  if (limited(`categorise:${req.user.id}`, PARSES_PER_DAY * 3, DAY)) return res.status(429).json({ error: "You've sorted a lot of statements today. Please try again tomorrow." });
+  if (!isType(req.body.type)) return res.status(400).json({ error: 'Please choose a budget type.' });
+  const txs = (Array.isArray(req.body.transactions) ? req.body.transactions : []).slice(0, 2000) as Transaction[];
+  if (!txs.length) return res.status(400).json({ error: 'No transactions in the selected date range.' });
+  const preview = await categoriseTransactions(txs.map((t) => ({ ...t, amount: Math.abs(money(t.amount)), description: str(t.description, 200) })), req.body.type);
+  res.json({ preview });
+}));
+
+app.post('/api/upload/parse-old-budget', requireAuth, wipeUploads, upload.single('file'), open(async (req, res) => {
+  const r = req as AuthedRequest;
+  if (!aiConfigured()) return res.status(503).json({ error: 'Document parsing is not available yet. Please try again later.' });
+  if (parseLimitHit(r, res)) return;
+  const f = req.file;
+  if (!f) return res.status(400).json({ error: 'Please choose a file.' });
+  const ext = path.extname(f.originalname).toLowerCase();
+  if (!['.pdf', '.csv', '.txt'].includes(ext)) return res.status(400).json({ error: 'Please upload a PDF, CSV or TXT file.' });
+  const preview = await parseOldBudget(f.buffer, f.mimetype, f.originalname);
+  res.json({ preview });
+}));
+
+// ---------- partner leads ----------
+function leadRoute(kind: 'finfix-debt') {
+  return authed((req, res) => {
+    const name = str(req.body.name, 100);
+    const phone = str(req.body.phone, 20);
+    const email = normEmail(req.body.email) || req.user.email;
+    if (!name || !phone) return res.status(400).json({ error: 'Please add your name and phone number.' });
+    if (req.body.consent !== true) return res.status(400).json({ error: 'Please tick the box to agree to be contacted.' });
+    upsert('leads', { id: newId(), userId: req.user.id, kind, name, email, phone, message: str(req.body.message, 1000), budgetId: str(req.body.budgetId, 64) || undefined, createdAt: now() });
+    res.status(201).json({ ok: true });
+  });
+}
+app.post('/api/debt-consolidation-lead', ...leadRoute('finfix-debt'));
+
+app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found.' }));
+
+// ---------- errors ----------
+app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+  if (err instanceof AiUnavailableError) return res.status(503).json({ error: err.message });
+  if (err instanceof AiError) return res.status(err.status).json({ error: err.message });
+  if (err instanceof multer.MulterError) return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'That file is too big (max 15 MB).' : err.message });
+  console.error('[server]', err);
+  res.status(500).json({ error: 'Eish, something went wrong on our side. Please try again.' });
 });
+
+// ---------- front end ----------
+async function start() {
+  if (!process.env.JWT_SECRET && process.env.NODE_ENV !== 'development') {
+    console.error('[config] JWT_SECRET is not set. Sign-in will fail until you add it to your environment variables.');
+  }
+  await initDb();
+  // Built app: dist/server.js serves the React build in dist/client (next to it).
+  // Dev (npm run dev): no client folder next to server.ts, so Vite serves the front end.
+  const clientDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'client');
+  if (process.env.NODE_ENV !== 'development' && fs.existsSync(path.join(clientDir, 'index.html'))) {
+    app.use(express.static(clientDir, { index: false }));
+    app.get('*', (_req, res) => res.sendFile(path.join(clientDir, 'index.html')));
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({ server: { middlewareMode: true, hmr: false }, appType: 'spa' });
+    app.use(vite.middlewares);
+  }
+  app.listen(PORT, '0.0.0.0', () => console.log(`BudgetBro running on http://localhost:${PORT}`));
+}
+start();
+

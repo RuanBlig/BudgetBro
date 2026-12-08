@@ -1,360 +1,122 @@
-import React, { useState } from 'react';
-import { Link, useLocation } from 'wouter';
-import { LogOut, User as UserIcon, KeyRound, X, Check, Loader2, Shield, LayoutDashboard } from 'lucide-react';
-import { logout, getAuthHeader } from '../utils.js';
-import { User as UserType } from '../types.js';
+import { useState, type FormEvent } from 'react';
+import { NavLink, Link } from 'react-router-dom';
+import { LayoutDashboard, LogOut, UserCircle } from 'lucide-react';
+import { api, tokenStore } from '../lib/api';
+import { changePassword, deleteAccount } from '../lib/account';
+import { useAuth } from '../lib/auth';
+import type { PublicUser } from '../lib/types';
+import { ErrorNote, Field, Logo, Modal, Spinner, SuccessNote } from './ui';
 
-const budgetBroLogo = '/src/BudgetBro-logo.png';
-
-interface NavigationProps {
-  user: UserType;
-  onLogout: () => void;
-  onUpdateUser?: (updated: UserType) => void;
-}
-
-export default function Navigation({ user, onLogout, onUpdateUser }: NavigationProps) {
-  const [location] = useLocation();
-  const [isProfileOpen, setIsProfileOpen] = useState(false);
-
-  // Profile edit form state
-  const [firstName, setFirstName] = useState(user.firstName || user.name?.split(' ')[0] || '');
-  const [lastName, setLastName] = useState(user.lastName || user.name?.split(' ').slice(1).join(' ') || '');
-  const [displayName, setDisplayName] = useState(user.displayName || user.name || '');
-  const [city, setCity] = useState(user.city || '');
-  const [currentPassword, setCurrentPassword] = useState('');
-  const [newPassword, setNewPassword] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
-
-  const handleLogoutClick = () => {
-    logout();
-    onLogout();
-  };
-
-  const handleOpenProfile = () => {
-    setFirstName(user.firstName || user.name?.split(' ')[0] || '');
-    setLastName(user.lastName || user.name?.split(' ').slice(1).join(' ') || '');
-    setDisplayName(user.displayName || user.name || '');
-    setCity(user.city || '');
-    setCurrentPassword('');
-    setNewPassword('');
-    setError(null);
-    setSuccess(null);
-    setIsProfileOpen(true);
-  };
-
-  const handleSaveProfile = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setSuccess(null);
-
-    const calculatedName = displayName.trim() || `${firstName.trim()} ${lastName.trim()}`.trim();
-
-    if (!calculatedName) {
-      setError('Name or Display Name cannot be empty');
-      return;
-    }
-
-    if (newPassword && newPassword.trim().length < 4) {
-      setError('New password must be at least 4 characters');
-      return;
-    }
-
-    setSaving(true);
-    try {
-      const response = await fetch('/api/auth/profile', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          ...getAuthHeader()
-        },
-        body: JSON.stringify({
-          firstName: firstName.trim(),
-          lastName: lastName.trim(),
-          displayName: displayName.trim(),
-          city: city.trim(),
-          name: calculatedName,
-          ...(newPassword ? { newPassword: newPassword.trim(), currentPassword } : {})
-        })
-      });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.error || 'Failed to update profile');
-      }
-
-      setSuccess('Profile updated successfully!');
-      if (onUpdateUser) {
-        onUpdateUser(data);
-      }
-      setTimeout(() => {
-        setIsProfileOpen(false);
-        setSuccess(null);
-        setCurrentPassword('');
-        setNewPassword('');
-      }, 1200);
-    } catch (err: any) {
-      setError(err.message || 'An error occurred while updating profile');
-    } finally {
-      setSaving(false);
-    }
-  };
+export default function Navigation() {
+  const { user } = useAuth();
+  const [profileOpen, setProfileOpen] = useState(false);
 
   return (
-    <>
-      <nav className="bg-white text-[#1A1A1A] border-b border-[#E5E1DA] sticky top-0 z-40 shadow-sm">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="flex items-center justify-between h-16">
-            {/* Logo */}
-            <div className="flex items-center space-x-3">
-              <Link href="/" className="flex items-center space-x-2.5 focus:outline-none">
-                <img 
-                  src={budgetBroLogo} 
-                  alt="BudgetBro Logo" 
-                  referrerPolicy="no-referrer"
-                  className="h-8 sm:h-9 w-auto object-contain"
-                />
-                <span className="font-extrabold text-lg sm:text-xl tracking-tight text-[#1A1A1A] hover:text-emerald-700 transition-colors">
-                  BudgetBro
-                </span>
-              </Link>
-            </div>
+    <header className="sticky top-0 z-40 border-b border-line bg-white/90 backdrop-blur">
+      <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
+        <Link to="/"><Logo /></Link>
+        <nav className="flex items-center gap-1">
+          <NavLink to="/" end className={({ isActive }) => `inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-semibold transition ${isActive ? 'bg-emerald-deep text-white' : 'text-neutral-600 hover:bg-canvas hover:text-ink'}`}><LayoutDashboard size={16} /><span className="hidden sm:inline">My budgets</span></NavLink>
+          <button onClick={() => setProfileOpen(true)} className="ml-1 inline-flex items-center gap-2 rounded-full border border-line py-1 pl-1 pr-3 text-sm font-semibold hover:bg-canvas">
+            <span className="grid h-7 w-7 place-items-center rounded-full bg-gold text-xs font-extrabold text-emerald-deep">{(user?.displayName || user?.firstName || '?').slice(0, 1).toUpperCase()}</span>
+            <span className="hidden max-w-[120px] truncate sm:inline">{user?.displayName || user?.firstName}</span>
+          </button>
+        </nav>
+      </div>
+      {profileOpen && user && <ProfileModal user={user} onClose={() => setProfileOpen(false)} />}
+    </header>
+  );
+}
 
-            {/* Navigation Menu */}
-            <div className="flex items-center space-x-1 sm:space-x-2">
-              <Link
-                href="/"
-                className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold transition-all ${
-                  location === '/' || location.startsWith('/budget/')
-                    ? 'bg-neutral-100 text-neutral-900 font-extrabold'
-                    : 'text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100/70'
-                }`}
-              >
-                <LayoutDashboard className="h-4 w-4 text-neutral-500" />
-                <span className="hidden xs:inline sm:inline">Budgets</span>
-              </Link>
+function ProfileModal({ user, onClose }: { user: PublicUser; onClose: () => void }) {
+  const { setUser, signOut } = useAuth();
+  const [form, setForm] = useState({ firstName: user.firstName, lastName: user.lastName, displayName: user.displayName, city: user.city, isBusinessOwner: user.isBusinessOwner, currentPassword: '', newPassword: '' });
+  const [error, setError] = useState('');
+  const [ok, setOk] = useState('');
+  const [busy, setBusy] = useState(false);
+  const set = (k: 'firstName' | 'lastName' | 'displayName' | 'city' | 'currentPassword' | 'newPassword') => (e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.value });
 
-              <Link
-                href="/policies"
-                className={`flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl text-xs sm:text-sm font-bold transition-all ${
-                  location === '/policies'
-                    ? 'bg-emerald-50 text-emerald-800 border border-emerald-200/80 shadow-xs font-extrabold'
-                    : 'text-neutral-700 hover:text-emerald-800 hover:bg-emerald-50/50'
-                }`}
-              >
-                <Shield className="h-4 w-4 text-emerald-600" />
-                <span>Policies</span>
-              </Link>
-            </div>
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true); setError(''); setOk('');
+    try {
+      const body: Record<string, string | boolean> = { firstName: form.firstName, lastName: form.lastName, displayName: form.displayName, city: form.city, isBusinessOwner: form.isBusinessOwner };
+      let r: { user: PublicUser; token?: string };
+      if (form.newPassword) {
+        if (form.newPassword.length < 8) throw new Error('New password must be at least 8 characters.');
+        r = await changePassword(form.currentPassword, form.newPassword, body);
+        if (r.token) tokenStore.set(r.token); // other devices are signed out
+      } else {
+        r = await api<{ user: PublicUser }>('/api/auth/profile', { method: 'PUT', body });
+      }
+      setUser(r.user);
+      setForm({ ...form, currentPassword: '', newPassword: '' });
+      setOk('Profile saved. Sharp sharp!');
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
 
-            {/* Profile Tab */}
-            <div className="flex items-center">
-              <button
-                onClick={handleOpenProfile}
-                title="Edit Profile"
-                className="flex items-center space-x-2.5 px-3 py-1.5 rounded-xl hover:bg-neutral-100/80 transition-colors cursor-pointer border border-transparent hover:border-neutral-200 group text-left focus:outline-none"
-              >
-                <div className="p-1.5 bg-emerald-100 text-emerald-800 rounded-lg group-hover:bg-emerald-600 group-hover:text-white transition-colors">
-                  <UserIcon className="h-4 w-4" />
-                </div>
-                <div className="flex flex-col items-start text-left">
-                  <span className="text-xs font-bold text-neutral-800 group-hover:text-emerald-700 transition-colors">
-                    {user.name}
-                  </span>
-                  <span className="text-[10px] text-neutral-400 font-mono">
-                    {user.isBusinessOwner ? 'Business Owner' : 'Personal User'}
-                  </span>
-                </div>
-              </button>
-            </div>
+  return (
+    <Modal open onClose={onClose} title={<span className="inline-flex items-center gap-2"><UserCircle size={20} className="text-emerald" /> Your profile</span>}>
+      <form onSubmit={save} className="space-y-4">
+        <p className="text-sm text-neutral-600">{user.email}</p>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="First name"><input className="input" value={form.firstName} onChange={set('firstName')} /></Field>
+          <Field label="Last name"><input className="input" value={form.lastName} onChange={set('lastName')} /></Field>
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Display name"><input className="input" value={form.displayName} onChange={set('displayName')} /></Field>
+          <Field label="City"><input className="input" value={form.city} onChange={set('city')} placeholder="e.g. Durban" /></Field>
+        </div>
+        <label className="flex items-center gap-3 rounded-xl border border-line p-3 text-sm">
+          <input type="checkbox" className="h-4 w-4 accent-emerald" checked={form.isBusinessOwner} onChange={(e) => setForm({ ...form, isBusinessOwner: e.target.checked })} />
+          <span><strong>I'm a business owner</strong> <span className="text-neutral-500">(unlocks Business and Combined budgets)</span></span>
+        </label>
+        <div className="rounded-xl border border-line bg-canvas/60 p-4">
+          <p className="mb-3 text-sm font-bold">Change password</p>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Current"><input className="input" type="password" value={form.currentPassword} onChange={set('currentPassword')} autoComplete="current-password" /></Field>
+            <Field label="New"><input className="input" type="password" minLength={8} value={form.newPassword} onChange={set('newPassword')} autoComplete="new-password" /></Field>
           </div>
         </div>
-      </nav>
-
-      {/* Mini Profile Modal */}
-      {isProfileOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/40 backdrop-blur-xs animate-in fade-in duration-200">
-          <div className="bg-white rounded-2xl shadow-2xl border border-neutral-200 w-full max-w-md max-h-[90vh] flex flex-col overflow-hidden relative animate-in zoom-in-95 duration-200">
-            {/* Modal Header */}
-            <div className="px-5 sm:px-6 py-4 border-b border-neutral-100 flex items-center justify-between bg-neutral-50/60 shrink-0">
-              <div className="flex items-center space-x-3">
-                <div className="p-2 bg-emerald-100 text-emerald-700 rounded-xl shrink-0">
-                  <UserIcon className="h-5 w-5" />
-                </div>
-                <div>
-                  <h3 className="font-bold text-[#1A1A1A] text-base">Account Profile</h3>
-                  <p className="text-xs text-neutral-500">Edit your profile details and security credentials</p>
-                </div>
-              </div>
-              <button
-                onClick={() => setIsProfileOpen(false)}
-                className="p-2 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200/60 transition-colors"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            {/* Modal Body */}
-            <form onSubmit={handleSaveProfile} className="p-5 sm:p-6 space-y-4 overflow-y-auto flex-1">
-              {error && (
-                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-700 text-xs font-semibold">
-                  {error}
-                </div>
-              )}
-
-              {success && (
-                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-700 text-xs font-semibold flex items-center gap-2">
-                  <Check className="h-4 w-4" />
-                  {success}
-                </div>
-              )}
-
-              {/* Email (Read Only) */}
-              <div>
-                <label className="block text-xs font-semibold text-neutral-500 uppercase tracking-wider mb-1">
-                  Email Address
-                </label>
-                <input
-                  type="email"
-                  value={user.email}
-                  disabled
-                  className="w-full px-3.5 py-3 sm:py-2.5 bg-neutral-100 border border-neutral-200 rounded-xl text-sm font-medium text-neutral-500 cursor-not-allowed"
-                />
-              </div>
-
-              {/* Full Name | Surname Grid */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 sm:gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-neutral-700 uppercase tracking-wider mb-1">
-                    First Name / Full Name
-                  </label>
-                  <input
-                    type="text"
-                    value={firstName}
-                    onChange={(e) => setFirstName(e.target.value)}
-                    placeholder="First Name"
-                    className="w-full px-3.5 py-3 sm:py-2.5 bg-white border border-neutral-300 rounded-xl text-sm font-medium text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 transition-all"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-neutral-700 uppercase tracking-wider mb-1">
-                    Surname
-                  </label>
-                  <input
-                    type="text"
-                    value={lastName}
-                    onChange={(e) => setLastName(e.target.value)}
-                    placeholder="Surname"
-                    className="w-full px-3.5 py-3 sm:py-2.5 bg-white border border-neutral-300 rounded-xl text-sm font-medium text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 transition-all"
-                  />
-                </div>
-              </div>
-
-              {/* Display Name Field */}
-              <div>
-                <label className="block text-xs font-semibold text-neutral-700 uppercase tracking-wider mb-1">
-                  Display Name
-                </label>
-                <input
-                  type="text"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder="How should BudgetBro address you?"
-                  className="w-full px-3.5 py-3 sm:py-2.5 bg-white border border-neutral-300 rounded-xl text-sm font-medium text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 transition-all"
-                />
-              </div>
-
-              {/* City Field */}
-              <div>
-                <label className="block text-xs font-semibold text-neutral-700 uppercase tracking-wider mb-1">
-                  City
-                </label>
-                <input
-                  type="text"
-                  value={city}
-                  onChange={(e) => setCity(e.target.value)}
-                  placeholder="e.g. Johannesburg, Cape Town, Durban"
-                  className="w-full px-3.5 py-3 sm:py-2.5 bg-white border border-neutral-300 rounded-xl text-sm font-medium text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 transition-all"
-                />
-              </div>
-
-              {/* Password Section */}
-              <div className="pt-2 border-t border-neutral-100 space-y-3">
-                <span className="text-xs font-bold text-neutral-700 flex items-center gap-1.5">
-                  <KeyRound className="h-3.5 w-3.5 text-neutral-500" />
-                  Password
-                </span>
-
-                <div>
-                  <label className="block text-xs sm:text-[11px] font-medium text-neutral-600 mb-1">
-                    New Password
-                  </label>
-                  <input
-                    type="password"
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="Enter new password (min 4 chars)"
-                    className="w-full px-3.5 py-3 sm:py-2 bg-white border border-neutral-300 rounded-xl text-sm font-medium text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 transition-all"
-                  />
-                </div>
-
-                {newPassword.length > 0 && (
-                  <div>
-                    <label className="block text-xs sm:text-[11px] font-medium text-neutral-600 mb-1">
-                      Current Password (for verification)
-                    </label>
-                    <input
-                      type="password"
-                      value={currentPassword}
-                      onChange={(e) => setCurrentPassword(e.target.value)}
-                      placeholder="Enter current password"
-                      className="w-full px-3.5 py-3 sm:py-2 bg-white border border-neutral-300 rounded-xl text-sm font-medium text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 transition-all"
-                    />
-                  </div>
-                )}
-              </div>
-
-              {/* Modal Actions */}
-              <div className="pt-4 border-t border-neutral-100 flex items-center justify-between shrink-0">
-                <button
-                  type="button"
-                  onClick={handleLogoutClick}
-                  className="px-3.5 py-2.5 sm:py-2 rounded-xl text-sm sm:text-xs font-bold text-rose-600 hover:text-rose-700 hover:bg-rose-50 border border-rose-200/80 transition-colors flex items-center space-x-1.5 cursor-pointer"
-                >
-                  <LogOut className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
-                  <span>Logout</span>
-                </button>
-
-                <div className="flex items-center space-x-2">
-                  <button
-                    type="button"
-                    onClick={() => setIsProfileOpen(false)}
-                    className="px-4 py-2.5 sm:py-2 rounded-xl text-sm sm:text-xs font-bold text-neutral-600 hover:bg-neutral-100 transition-colors"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={saving}
-                    className="px-5 py-2.5 sm:py-2 rounded-xl text-sm sm:text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-all flex items-center space-x-1.5 disabled:opacity-50 cursor-pointer"
-                  >
-                    {saving ? (
-                      <>
-                        <Loader2 className="h-4 w-4 sm:h-3.5 sm:w-3.5 animate-spin" />
-                        <span>Saving...</span>
-                      </>
-                    ) : (
-                      <span>Save Changes</span>
-                    )}
-                  </button>
-                </div>
-              </div>
-            </form>
-          </div>
+        <ErrorNote>{error}</ErrorNote>
+        <SuccessNote>{ok}</SuccessNote>
+        <DeleteAccount />
+        <div className="flex items-center justify-between gap-2 pt-1">
+          <button type="button" onClick={signOut} className="btn-ghost text-red-600"><LogOut size={16} /> Sign Out</button>
+          <button className="btn-primary" disabled={busy}>{busy && <Spinner />} Save changes</button>
         </div>
-      )}
-    </>
+      </form>
+    </Modal>
+  );
+}
+
+function DeleteAccount() {
+  const { signOut } = useAuth();
+  const [open, setOpen] = useState(false);
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  if (!open) {
+    return <button type="button" onClick={() => setOpen(true)} className="text-xs font-semibold text-neutral-500 hover:text-red-600">Delete my account</button>;
+  }
+  return (
+    <div className="space-y-3 rounded-xl border border-red-200 bg-red-50 p-4">
+      <p className="text-sm font-bold text-red-700">Delete your account and all your data?</p>
+      <p className="text-sm text-red-700">Your budgets and profile are permanently deleted. This can't be undone. Export anything you want to keep first.</p>
+      <Field label="Type your password to confirm"><input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" /></Field>
+      <ErrorNote>{error}</ErrorNote>
+      <div className="flex gap-2">
+        <button type="button" className="btn-ghost" onClick={() => { setOpen(false); setPassword(''); setError(''); }}>Cancel</button>
+        <button type="button" className="btn bg-red-600 text-white hover:bg-red-700" disabled={!password || busy}
+          onClick={async () => {
+            setBusy(true); setError('');
+            try { await deleteAccount(password); signOut(); } catch (e) { setError((e as Error).message); setBusy(false); }
+          }}>{busy && <Spinner />} Permanently delete</button>
+      </div>
+    </div>
   );
 }

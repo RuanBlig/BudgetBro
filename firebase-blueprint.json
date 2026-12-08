@@ -1,132 +1,73 @@
 {
-  "entities": {
-    "User": {
-      "title": "User",
-      "description": "User profile containing onboarding state and contact details",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "email": { "type": "string" },
-        "name": { "type": "string" },
-        "phone": { "type": "string" },
-        "isBusinessOwner": { "type": "boolean" },
-        "wantsFinancialPlanning": { "type": "boolean" },
-        "onboardingComplete": { "type": "boolean" },
-        "passwordHash": { "type": "string" }
-      },
-      "required": ["id", "email", "name", "onboardingComplete"]
+  "app": "BudgetBro",
+  "description": "Cloud Firestore collections mirrored from the server's data file. Every document id equals its 'id' field. Zero-knowledge: budgets and goals are AES-256-GCM ciphertext encrypted in the user's browser; the server cannot read them.",
+  "collections": {
+    "users": {
+      "fields": [
+        "id",
+        "email",
+        "passwordHash (salted scrypt of a browser-derived auth key; the password never reaches the server)",
+        "kdf {salt, iterations} (PBKDF2-SHA256 settings)",
+        "wrappedKey {iv, ct} (the user's data key, encrypted with a key only their password can produce)",
+        "sessionVersion",
+        "firstName",
+        "lastName",
+        "displayName",
+        "city",
+        "mobile",
+        "isBusinessOwner",
+        "envestproOptIn",
+        "onboarded",
+        "createdAt",
+        "reset {tokenHash, codeHash, expires, attempts} | null"
+      ]
     },
-    "Budget": {
-      "title": "Budget",
-      "description": "A budget sheet (personal, business, or combined)",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "userId": { "type": "string" },
-        "name": { "type": "string" },
-        "month": { "type": "string" },
-        "year": { "type": "number" },
-        "budgetType": { "type": "string" },
-        "createdAt": { "type": "string" }
-      },
-      "required": ["id", "userId", "name", "month", "year", "budgetType"]
+    "budgets": {
+      "fields": [
+        "id",
+        "userId",
+        "iv",
+        "ct (encrypted budget incl. sections, items, notes, salary calculator)",
+        "createdAt",
+        "updatedAt"
+      ]
     },
-    "Section": {
-      "title": "Section",
-      "description": "A category section within a budget",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "budgetId": { "type": "string" },
-        "title": { "type": "string" },
-        "sortOrder": { "type": "number" }
-      },
-      "required": ["id", "budgetId", "title", "sortOrder"]
+    "goals": {
+      "fields": [
+        "id",
+        "userId",
+        "iv",
+        "ct (encrypted goal)",
+        "createdAt",
+        "updatedAt"
+      ]
     },
-    "Item": {
-      "title": "Item",
-      "description": "A specific income, expense, or savings item inside a section",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "sectionId": { "type": "string" },
-        "budgetId": { "type": "string" },
-        "label": { "type": "string" },
-        "amount": { "type": "number" },
-        "tag": { "type": "string" },
-        "category": { "type": "string" },
-        "sortOrder": { "type": "number" },
-        "flagged": { "type": "boolean" },
-        "active": { "type": "boolean" }
-      },
-      "required": ["id", "sectionId", "budgetId", "label", "amount", "sortOrder"]
+    "leads": {
+      "fields": [
+        "id",
+        "userId",
+        "kind (finfix-debt|envestpro|envestpro-onboarding)",
+        "name",
+        "email",
+        "phone",
+        "message",
+        "budgetId?",
+        "createdAt"
+      ]
     },
-    "Goal": {
-      "title": "Goal",
-      "description": "A savings or payoff goal tracked by the user",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "userId": { "type": "string" },
-        "title": { "type": "string" },
-        "targetAmount": { "type": "number" },
-        "currentAmount": { "type": "number" },
-        "targetDate": { "type": "string" },
-        "createdAt": { "type": "string" }
-      },
-      "required": ["id", "userId", "title", "targetAmount", "currentAmount"]
-    },
-    "Policy": {
-      "title": "Policy",
-      "description": "An insurance, life, medical, or financial policy document and coverage details",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "userId": { "type": "string" },
-        "name": { "type": "string" },
-        "category": { "type": "string" },
-        "provider": { "type": "string" },
-        "policyNumber": { "type": "string" },
-        "premiumAmount": { "type": "number" },
-        "coverAmount": { "type": "number" },
-        "startDate": { "type": "string" },
-        "renewalDate": { "type": "string" },
-        "beneficiaries": { "type": "string" },
-        "notes": { "type": "string" },
-        "fileName": { "type": "string" },
-        "fileType": { "type": "string" },
-        "fileData": { "type": "string" },
-        "aiAnalysis": { "type": "object" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" }
-      },
-      "required": ["id", "userId", "name", "category", "provider", "premiumAmount"]
+    "payments": {
+      "fields": [
+        "id",
+        "userId",
+        "amount",
+        "method",
+        "purpose (bank-statement|old-budget)",
+        "status (paid|consumed)",
+        "provider",
+        "createdAt",
+        "consumedAt?"
+      ]
     }
   },
-  "firestore": {
-    "users/{userId}": {
-      "schema": "User",
-      "description": "Registered users"
-    },
-    "budgets/{budgetId}": {
-      "schema": "Budget",
-      "description": "User budgets"
-    },
-    "sections/{sectionId}": {
-      "schema": "Section",
-      "description": "Budget category sections"
-    },
-    "items/{itemId}": {
-      "schema": "Item",
-      "description": "Items in a budget section"
-    },
-    "goals/{goalId}": {
-      "schema": "Goal",
-      "description": "Financial goals"
-    },
-    "policies/{policyId}": {
-      "schema": "Policy",
-      "description": "User insurance and financial policies"
-    }
-  }
+  "securityRules": "All access goes through the Express server using the Admin SDK. Lock Firestore client access with: allow read, write: if false;"
 }

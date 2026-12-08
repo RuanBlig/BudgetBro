@@ -1,134 +1,49 @@
-import React, { useState, useEffect } from 'react';
-import { Route, Switch, useLocation } from 'wouter';
-import AuthPage from './components/AuthPage.js';
-import OnboardingFlow from './components/OnboardingFlow.js';
-import Navigation from './components/Navigation.js';
-import Dashboard from './components/Dashboard.js';
-import BudgetEditor from './components/BudgetEditor.js';
-import PoliciesPage from './components/PoliciesPage.js';
-import { User } from './types.js';
-import { getAuthHeader } from './utils.js';
+import { useState } from 'react';
+import { Navigate, Route, Routes } from 'react-router-dom';
+import { useAuth } from './lib/auth';
+import AuthPage from './pages/AuthPage';
+import OnboardingFlow from './pages/OnboardingFlow';
+import Dashboard from './pages/Dashboard';
+import BudgetEditor from './pages/BudgetEditor';
+import Navigation from './components/Navigation';
+import { AppVersion, PageLoader } from './components/ui';
+
+/** Reads ?resetToken=...&email=... once, then strips it from the address bar. */
+function useResetParams() {
+  const [params] = useState(() => {
+    const q = new URLSearchParams(window.location.search);
+    const token = q.get('resetToken');
+    const email = q.get('email') || '';
+    if (token) window.history.replaceState({}, '', window.location.pathname);
+    return token ? { token, email } : null;
+  });
+  return params;
+}
 
 export default function App() {
-  const [token, setToken] = useState<string | null>(localStorage.getItem('budget_ai_token'));
-  const [user, setUser] = useState<User | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [, setLocation] = useLocation();
+  const { user, loading } = useAuth();
+  const reset = useResetParams();
+  const [resetDone, setResetDone] = useState(false);
 
-  const fetchUserProfile = async () => {
-    if (!token) {
-      setLoading(false);
-      return;
-    }
-
-    try {
-      const response = await fetch('/api/auth/me', {
-        headers: getAuthHeader()
-      });
-
-      if (response.ok) {
-        const userData = await response.json();
-        setUser(userData);
-      } else {
-        // Token is invalid/expired
-        localStorage.removeItem('budget_ai_token');
-        setToken(null);
-        setUser(null);
-      }
-    } catch (err) {
-      console.error('Failed to fetch user profile:', err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchUserProfile();
-  }, [token]);
-
-  const handleAuthSuccess = (newToken: string, authenticatedUser: User) => {
-    setToken(newToken);
-    setUser(authenticatedUser);
-    
-    // Redirect based on onboarding state
-    if (!authenticatedUser.onboardingComplete) {
-      setLocation('/onboarding');
-    } else {
-      setLocation('/');
-    }
-  };
-
-  const handleOnboardingComplete = (updatedUser: User) => {
-    setUser(updatedUser);
-  };
-
-  const handleLogout = () => {
-    setToken(null);
-    setUser(null);
-    setLocation('/login');
-  };
-
-  if (loading) {
-    return (
-      <div className="min-h-screen bg-neutral-900 flex items-center justify-center text-white">
-        <div className="space-y-4 text-center">
-          <div className="h-10 w-10 border-4 border-amber-500/20 border-t-amber-500 animate-spin rounded-full mx-auto" />
-          <p className="text-xs font-mono tracking-widest text-neutral-400 uppercase">Verifying Ledger Securing...</p>
-        </div>
-      </div>
-    );
+  // A reset link always wins, even if a previous session token is stored.
+  if (reset && !resetDone) {
+    return <AuthPage initialMode="reset" resetToken={reset.token} resetEmail={reset.email} onResetComplete={() => setResetDone(true)} />;
   }
-
-  // Not logged in -> Show login/signup screen
-  if (!token || !user) {
-    return <AuthPage onAuthSuccess={handleAuthSuccess} />;
-  }
-
-  // Logged in but Onboarding incomplete -> Enforce onboarding flow
-  if (!user.onboardingComplete) {
-    return <OnboardingFlow user={user} onComplete={handleOnboardingComplete} />;
-  }
+  if (loading) return <PageLoader />;
+  if (!user) return <AuthPage />;
+  if (!user.onboarded) return <OnboardingFlow />;
 
   return (
-    <div className="min-h-screen bg-neutral-50 text-neutral-900 flex flex-col">
-      <Navigation user={user} onLogout={handleLogout} onUpdateUser={setUser} />
-      
-      <main className="flex-1">
-        <Switch>
-          <Route path="/">
-            <Dashboard user={user} onUpdateUser={setUser} />
-          </Route>
-          
-          <Route path="/onboarding">
-            <div className="py-12">
-              <OnboardingFlow user={user} onComplete={handleOnboardingComplete} />
-            </div>
-          </Route>
-          
-          <Route path="/budget/:id">
-            {(params) => (
-              <BudgetEditor
-                budgetId={params.id}
-                user={user}
-                onBack={() => setLocation('/')}
-              />
-            )}
-          </Route>
-          
-          <Route path="/policies">
-            <PoliciesPage user={user} />
-          </Route>
-
-          <Route>
-            <div className="max-w-md mx-auto text-center py-20 space-y-4">
-              <h2 className="text-2xl font-black text-neutral-800">Page not found</h2>
-              <button onClick={() => setLocation('/')} className="px-5 py-2.5 bg-neutral-900 text-white rounded-xl text-xs font-bold shadow">
-                Go to Dashboard
-              </button>
-            </div>
-          </Route>
-        </Switch>
+    <div className="min-h-screen">
+      <Navigation />
+      <main className="mx-auto max-w-6xl px-4 pb-16 pt-6 sm:px-6">
+        <Routes>
+          <Route path="/" element={<Dashboard />} />
+          <Route path="/budgets/:id" element={<BudgetEditor />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
       </main>
+      <footer className="pb-6"><AppVersion /></footer>
     </div>
   );
 }
