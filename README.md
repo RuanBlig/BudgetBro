@@ -40,7 +40,7 @@ Without email keys, reset emails are printed to the server console instead of se
 
 ## Before launch (important)
 - **Document parsing is free.** Bank statement and old budget parsing cost nothing to users, but each parse is a paid Google Gemini call for you. Each user is capped at 5 parses a day (`PARSES_PER_DAY` in `server.ts`). Set a monthly budget alert in Google Cloud so a spike can't surprise you.
-- **Firestore**: lock client access with `allow read, write: if false;` (all access goes through the server). See `firebase-blueprint.json`.
+- **Firestore**: lock client access with `allow read, write: if false;` (all access goes through the server).
 - **POPIA**: partner leads (FinFix) are only saved after the user ticks a consent box. Add a privacy policy page before launch.
 - PAYE estimator uses SARS 2026/27 tables (`src/lib/paye.ts`). Update each March after the Budget speech.
 
