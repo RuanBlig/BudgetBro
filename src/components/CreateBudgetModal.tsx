@@ -7,6 +7,7 @@ import { zar } from '../lib/format';
 import { ALL_SECTIONS, BUDGET_TYPE_LABEL, MONTHS } from '../lib/templates';
 import type { BudgetType, ParsedPreview, Transaction } from '../lib/types';
 import { ErrorNote, Field, Modal, Spinner } from './ui';
+import { ShakaLoader } from './ShakaLoader';
 
 type Tab = 'blank' | 'statement' | 'old';
 type Stage = 'form' | 'working' | 'preview';
@@ -264,11 +265,7 @@ export default function CreateBudgetModal({ open, onClose, onCreated }: Props) {
         )}
 
         {stage === 'working' && (
-          <div className="flex flex-col items-center py-14 text-center">
-            <div className="relative grid h-16 w-16 place-items-center rounded-2xl bg-emerald-deep text-gold"><Sparkles /><span className="absolute -right-1 -top-1 h-4 w-4 animate-ping rounded-full bg-gold" /></div>
-            <p className="mt-5 text-lg font-bold">{progress}</p>
-            <p className="mt-1 text-sm text-neutral-500">This usually takes 20 to 60 seconds. Please keep this window open.</p>
-          </div>
+          <ShakaLoader title={progress} />
         )}
 
         {stage === 'preview' && preview && (
