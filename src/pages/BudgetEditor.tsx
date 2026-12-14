@@ -329,11 +329,11 @@ function SectionCard({ section, budget, collapsed, onToggle, income, onPatchItem
           const open = !collapsed.has(it.id);
           return (
             <div key={it.id}>
-              <ItemRow item={it} subCount={kids.length} canUp={idx > 0} canDown={idx < items.length - 1} onMove={(d) => onMove(it.id, d)} open={open} onToggleSubs={() => onToggle(it.id)} onAddSub={() => onAddSub(it.id)}
+              <ItemRow item={it} subCount={kids.length} canUp={idx > 0} onMove={(d) => onMove(it.id, d)} open={open} onToggleSubs={() => onToggle(it.id)} onAddSub={() => onAddSub(it.id)}
                 onPatch={(b) => onPatchItem(it.id, b)} onDelete={() => onDelete(it.id)} />
               {kids.length > 0 && open && (
                 <div className="ml-4 border-l-2 border-emerald/20 pl-1">
-                  {kids.map((k, ki) => <ItemRow key={k.id} item={k} isSub canUp={ki > 0} canDown={ki < kids.length - 1} onMove={(d) => onMove(k.id, d)} onPatch={(b) => onPatchItem(k.id, b)} onDelete={() => onDelete(k.id)} />)}
+                  {kids.map((k, ki) => <ItemRow key={k.id} item={k} isSub canUp={ki > 0} onMove={(d) => onMove(k.id, d)} onPatch={(b) => onPatchItem(k.id, b)} onDelete={() => onDelete(k.id)} />)}
                   <button onClick={() => onAddSub(it.id)} className="ml-2 inline-flex items-center gap-1 py-1.5 text-xs font-semibold text-emerald hover:underline"><Plus size={13} /> Add sub-line</button>
                 </div>
               )}
@@ -394,10 +394,9 @@ interface ItemRowProps {
   onAddSub?: () => void;
   onMove?: (dir: -1 | 1) => void;
   canUp?: boolean;
-  canDown?: boolean;
 }
 
-function ItemRow({ item, onPatch, onDelete, isSub, subCount = 0, open, onToggleSubs, onAddSub, onMove, canUp, canDown }: ItemRowProps) {
+function ItemRow({ item, onPatch, onDelete, isSub, subCount = 0, open, onToggleSubs, onAddSub, onMove, canUp }: ItemRowProps) {
   const isParent = subCount > 0;
   const [name, setName] = useState(item.name);
   const [planned, setPlanned] = useState(String(item.planned || ''));
@@ -411,7 +410,6 @@ function ItemRow({ item, onPatch, onDelete, isSub, subCount = 0, open, onToggleS
         {onMove && (
           <div className="mr-0.5 flex shrink-0 flex-col">
             <button type="button" title="Move up" aria-label="Move up" disabled={!canUp} onClick={() => onMove(-1)} className="rounded px-0.5 text-neutral-300 hover:text-emerald disabled:opacity-30 disabled:hover:text-neutral-300"><ChevronUp size={14} /></button>
-            <button type="button" title="Move down" aria-label="Move down" disabled={!canDown} onClick={() => onMove(1)} className="rounded px-0.5 text-neutral-300 hover:text-emerald disabled:opacity-30 disabled:hover:text-neutral-300"><ChevronDown size={14} /></button>
           </div>
         )}
         {isParent && (
