@@ -52,6 +52,8 @@ export interface Item {
   active: boolean;
   flagged: boolean;
   order: number;
+  /** Set on a sub-line: the id of the line it sits under (one level only). */
+  parentId?: string | null;
 }
 
 export interface Goal {
@@ -79,7 +81,7 @@ export interface FullBudget extends Budget {
 }
 
 /** Preview produced by AI parsing, before the user saves it as a budget. */
-export interface PreviewItem { name: string; planned: number; actual: number; kind?: 'fixed' | 'variable'; flagged?: boolean }
+export interface PreviewItem { name: string; planned: number; actual: number; kind?: 'fixed' | 'variable'; flagged?: boolean; children?: PreviewItem[] }
 export interface PreviewSection { key: string; items: PreviewItem[] }
 export interface ParsedPreview {
   suggestedName?: string;

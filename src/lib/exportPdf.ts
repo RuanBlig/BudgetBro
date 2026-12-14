@@ -1,6 +1,6 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { summarise, debtRisk } from './calc';
+import { summarise, debtRisk, childrenOf, rollUp, topLevel } from './calc';
 import { zar, pct } from './format';
 import { BUDGET_TYPE_LABEL, MONTHS } from './templates';
 import type { FullBudget } from './types';
@@ -55,8 +55,9 @@ export function exportBudgetPdf(b: FullBudget) {
     doc.setTextColor(...EMERALD_DEEP);
     doc.text(group === 'business' ? 'Business' : 'Personal', 40, y);
     for (const s of sections) {
-      const items = b.items.filter((i) => i.sectionId === s.id);
-      const totalP = items.reduce((t, i) => t + i.planned, 0);
+      const all = rollUp(b.items.filter((i) => i.sectionId === s.id));
+      const items = topLevel(all).sort((x, y) => x.order - y.order).flatMap((i) => [i, ...childrenOf(all, i.id).map((c) => ({ ...c, name: `      ${c.name}` }))]);
+      const totalP = topLevel(all).reduce((t, i) => t + i.planned, 0);
       autoTable(doc, {
         startY: (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + (s === sections[0] ? 34 : 12),
         head: [[s.name, 'Amount']],

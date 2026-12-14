@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, ChevronDown, ChevronsDownUp, ChevronsUpDown, Braces, FileDown, Flag, LayoutGrid, Columns2, Plus, Trash2, Pencil, Heart, Lock, Check, AlertCircle } from 'lucide-react';
-import { summarise } from '../lib/calc';
+import { ArrowLeft, ChevronDown, ChevronsDownUp, ChevronsUpDown, Braces, FileDown, Flag, LayoutGrid, Columns2, Plus, Trash2, Pencil, Heart, Lock, Check, AlertCircle, ListPlus } from 'lucide-react';
+import { childrenOf, rollUp, summarise, topLevel } from '../lib/calc';
 import { zar } from '../lib/format';
 import { BUDGET_TYPE_LABEL, MONTHS } from '../lib/templates';
 import { exportBudgetJson, exportBudgetPdf } from '../lib/exportPdf';
@@ -77,7 +77,11 @@ export default function BudgetEditor() {
     dirty.current = true;
     setSaveState('pending');
     setError('');
-    setBudget((b) => (b ? fn(b) : b));
+    setBudget((b) => {
+      if (!b) return b;
+      const next = fn(b);
+      return { ...next, items: rollUp(next.items) }; // keep parent lines equal to the sum of their sub-lines
+    });
   }, []);
 
   const planned = useMemo(() => (budget ? summarise(budget.sections, budget.items) : null), [budget]);
@@ -90,16 +94,45 @@ export default function BudgetEditor() {
   const patchItem = (itemId: string, body: Partial<Item>) => update((b) => ({ ...b, items: b.items.map((i) => (i.id === itemId ? { ...i, ...body } : i)) }));
   const newItem = (b: FullBudget, sectionId: string, name: string, planned = 0): Item => ({
     id: newId(), budgetId: b.id, sectionId, name, planned, actual: 0, kind: 'fixed', active: true, flagged: false,
-    order: b.items.filter((i) => i.sectionId === sectionId).length,
+    order: topLevel(b.items.filter((i) => i.sectionId === sectionId)).length, parentId: null,
   });
   const addItem = (sectionId: string) => update((b) => ({ ...b, items: [...b.items, newItem(b, sectionId, 'New item')] }));
-  const deleteItem = (itemId: string) => update((b) => ({ ...b, items: b.items.filter((i) => i.id !== itemId) }));
+
+  /** Adds a sub-line under a line. The first sub-line takes over the line's amount so totals don't suddenly change. */
+  const addSubItem = (parentId: string) => {
+    const next = new Set(collapsed); next.delete(parentId); saveCollapsed(next); // make sure the new sub-line is visible
+    update((b) => {
+      const parent = b.items.find((i) => i.id === parentId);
+      if (!parent || parent.parentId) return b;
+      const siblings = childrenOf(b.items, parentId);
+      const sub: Item = {
+        id: newId(), budgetId: b.id, sectionId: parent.sectionId, name: 'New sub-line',
+        planned: siblings.length ? 0 : parent.planned, actual: siblings.length ? 0 : parent.actual,
+        kind: parent.kind, active: true, flagged: false, order: siblings.length, parentId,
+      };
+      return { ...b, items: [...b.items, sub] };
+    });
+  };
+
+  /** Deletes a line with its sub-lines. Removing the last sub-line leaves the parent as a normal line at R0. */
+  const deleteItem = (itemId: string) => {
+    const item = budget.items.find((i) => i.id === itemId);
+    const kids = budget.items.filter((i) => i.parentId === itemId).length;
+    if (kids && !window.confirm(`Delete "${item?.name}" and its ${kids} sub-line${kids === 1 ? '' : 's'}?`)) return;
+    update((b) => {
+      const target = b.items.find((i) => i.id === itemId);
+      let items = b.items.filter((i) => i.id !== itemId && i.parentId !== itemId);
+      const pid = target?.parentId;
+      if (pid && !items.some((i) => i.parentId === pid)) items = items.map((i) => (i.id === pid ? { ...i, planned: 0, actual: 0 } : i));
+      return { ...b, items };
+    });
+  };
 
   /** Saves the calculator and writes its net pay onto the personal salary line (creating the line if needed). */
   const applySalary = (calc: NonNullable<FullBudget['salaryCalc']>, net: number) => update((b) => {
     const section = b.sections.find((s) => s.key === 'p_income');
     if (!section) return { ...b, salaryCalc: calc };
-    const lines = b.items.filter((i) => i.sectionId === section.id);
+    const lines = b.items.filter((i) => i.sectionId === section.id && !b.items.some((c) => c.parentId === i.id));
     const line = lines.find((i) => /salary/i.test(i.name)) || lines[0];
     const items = line ? b.items.map((i) => (i.id === line.id ? { ...i, planned: net } : i)) : [...b.items, newItem(b, section.id, 'Salary (net)', net)];
     return { ...b, salaryCalc: calc, items };
@@ -110,7 +143,7 @@ export default function BudgetEditor() {
     const calc = { ...(b.salaryCalc || { retirement: 0, medical: 0, medicalMembers: 1, other: 0 }), gross, age };
     let items = [...b.items];
     const setLine = (sectionId: string, match: RegExp, name: string, amount: number) => {
-      const line = items.find((i) => i.sectionId === sectionId && match.test(i.name));
+      const line = items.find((i) => i.sectionId === sectionId && match.test(i.name) && !items.some((c) => c.parentId === i.id));
       if (line) items = items.map((i) => (i.id === line.id ? { ...i, planned: amount } : i));
       else items = [...items, newItem({ ...b, items }, sectionId, name, amount)];
     };
@@ -126,7 +159,7 @@ export default function BudgetEditor() {
   });
 
   const allCollapsed = budget.sections.length > 0 && budget.sections.every((s) => collapsed.has(s.id));
-  const sectionProps = { budget, collapsed, onToggle: toggleSection, onPatchItem: patchItem, onAdd: addItem, onDelete: deleteItem, onPatchBudget: patchBudget, income: planned.income, onApplySalary: applySalary, onApplyPayroll: applyPayroll };
+  const sectionProps = { budget, collapsed, onToggle: toggleSection, onPatchItem: patchItem, onAdd: addItem, onAddSub: addSubItem, onDelete: deleteItem, onPatchBudget: patchBudget, income: planned.income, onApplySalary: applySalary, onApplyPayroll: applyPayroll };
   const groups = (['business', 'personal'] as const).map((g) => ({ g, sections: budget.sections.filter((s) => s.group === g) })).filter((x) => x.sections.length);
 
   return (
@@ -240,17 +273,19 @@ interface SectionProps {
   income: number;
   onPatchItem: (id: string, body: Partial<Item>) => void;
   onAdd: (sectionId: string) => void;
+  onAddSub: (parentId: string) => void;
   onDelete: (id: string) => void;
   onPatchBudget: (body: Partial<FullBudget>) => void;
   onApplySalary: (calc: NonNullable<FullBudget['salaryCalc']>, net: number) => void;
   onApplyPayroll: (gross: number, age: number, r: PayeResult) => void;
 }
 
-function SectionCard({ section, budget, collapsed, onToggle, income, onPatchItem, onAdd, onDelete, onPatchBudget, onApplySalary, onApplyPayroll }: SectionProps) {
-  const items = budget.items.filter((i) => i.sectionId === section.id);
+function SectionCard({ section, budget, collapsed, onToggle, income, onPatchItem, onAdd, onAddSub, onDelete, onPatchBudget, onApplySalary, onApplyPayroll }: SectionProps) {
+  const sectionItems = budget.items.filter((i) => i.sectionId === section.id);
+  const items = topLevel(sectionItems); // parents already include their sub-lines
   const totalP = items.reduce((t, i) => t + i.planned, 0);
   const roleColor = { income: 'bg-emerald', savings: 'bg-gold', debt: 'bg-red-500', giving: 'bg-pink-500', expense: 'bg-neutral-400' }[section.role];
-  const personalIncome = budget.sections.filter((s) => s.group === 'personal' && s.role === 'income').flatMap((s) => budget.items.filter((i) => i.sectionId === s.id)).reduce((t, i) => t + i.planned, 0);
+  const personalIncome = budget.sections.filter((s) => s.group === 'personal' && s.role === 'income').flatMap((s) => topLevel(budget.items.filter((i) => i.sectionId === s.id))).reduce((t, i) => t + i.planned, 0);
   const givingBase = budget.type === 'business' ? income : personalIncome;
 
   const isCollapsed = collapsed.has(section.id);
@@ -271,9 +306,24 @@ function SectionCard({ section, budget, collapsed, onToggle, income, onPatchItem
       {!isCollapsed && (<>
       <div className="px-2 py-1">
         <div className="hidden grid-cols-[1fr_130px_auto] gap-2 px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-neutral-400 sm:grid">
-          <span>Item</span><span className="text-right">Amount</span><span className="w-[52px]" />
+          <span>Item</span><span className="text-right">Amount</span><span className="w-[76px]" />
         </div>
-        {items.map((it) => <ItemRow key={it.id} item={it} onPatch={(b) => onPatchItem(it.id, b)} onDelete={() => onDelete(it.id)} />)}
+        {items.map((it) => {
+          const kids = childrenOf(sectionItems, it.id);
+          const open = !collapsed.has(it.id);
+          return (
+            <div key={it.id}>
+              <ItemRow item={it} subCount={kids.length} open={open} onToggleSubs={() => onToggle(it.id)} onAddSub={() => onAddSub(it.id)}
+                onPatch={(b) => onPatchItem(it.id, b)} onDelete={() => onDelete(it.id)} />
+              {kids.length > 0 && open && (
+                <div className="ml-4 border-l-2 border-emerald/20 pl-1">
+                  {kids.map((k) => <ItemRow key={k.id} item={k} isSub onPatch={(b) => onPatchItem(k.id, b)} onDelete={() => onDelete(k.id)} />)}
+                  <button onClick={() => onAddSub(it.id)} className="ml-2 inline-flex items-center gap-1 py-1.5 text-xs font-semibold text-emerald hover:underline"><Plus size={13} /> Add sub-line</button>
+                </div>
+              )}
+            </div>
+          );
+        })}
         {items.length === 0 && <p className="px-2 py-3 text-sm italic text-neutral-400">No items yet.</p>}
         <div className="flex items-center justify-between px-2 py-2">
           <button onClick={() => onAdd(section.id)} className="inline-flex items-center gap-1 text-sm font-semibold text-emerald hover:underline"><Plus size={15} /> Add item</button>
@@ -316,7 +366,20 @@ function GivingControl({ percent, base, current, onChange }: { percent: number; 
   );
 }
 
-function ItemRow({ item, onPatch, onDelete }: { item: Item; onPatch: (b: Partial<Item>) => void; onDelete: () => void }) {
+interface ItemRowProps {
+  item: Item;
+  onPatch: (b: Partial<Item>) => void;
+  onDelete: () => void;
+  /** Sub-line rows are indented and can't have sub-lines of their own. */
+  isSub?: boolean;
+  subCount?: number;
+  open?: boolean;
+  onToggleSubs?: () => void;
+  onAddSub?: () => void;
+}
+
+function ItemRow({ item, onPatch, onDelete, isSub, subCount = 0, open, onToggleSubs, onAddSub }: ItemRowProps) {
+  const isParent = subCount > 0;
   const [name, setName] = useState(item.name);
   const [planned, setPlanned] = useState(String(item.planned || ''));
   // Pick up changes made elsewhere (e.g. the salary calculator filling this line)
@@ -325,14 +388,27 @@ function ItemRow({ item, onPatch, onDelete }: { item: Item; onPatch: (b: Partial
 
   return (
     <div className={`grid grid-cols-[1fr_auto] items-center gap-x-2 gap-y-1 rounded-lg px-2 py-1 hover:bg-canvas/60 sm:grid-cols-[1fr_130px_auto] ${item.flagged ? 'bg-gold/10' : ''}`}>
-      <input className={`min-w-0 rounded-md border border-transparent bg-transparent px-1.5 py-1 text-sm hover:border-line focus:border-emerald focus:bg-white focus:outline-none `}
-        value={name} onChange={(e) => setName(e.target.value)} onBlur={() => name.trim() && name !== item.name && onPatch({ name: name.trim() })} />
+      <div className="flex min-w-0 items-center">
+        {isParent && (
+          <button type="button" onClick={onToggleSubs} aria-expanded={open} aria-label={open ? 'Hide sub-lines' : 'Show sub-lines'} className="shrink-0 rounded-md p-1 text-neutral-400 hover:text-ink">
+            <ChevronDown size={14} className={`transition-transform ${open ? '' : '-rotate-90'}`} />
+          </button>
+        )}
+        <input className={`min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-1.5 py-1 text-sm hover:border-line focus:border-emerald focus:bg-white focus:outline-none ${isParent ? 'font-semibold' : ''} ${isSub ? 'text-neutral-700' : ''}`}
+          value={name} onChange={(e) => setName(e.target.value)} onBlur={() => name.trim() && name !== item.name && onPatch({ name: name.trim() })} />
+        {isParent && !open && <span className="shrink-0 text-xs text-neutral-400">({subCount})</span>}
+      </div>
       <div className="row-span-2 flex items-center justify-end gap-0.5 sm:order-last sm:row-span-1">
+        {!isSub && onAddSub && <button title="Add sub-line" aria-label="Add sub-line" onClick={onAddSub} className="rounded-md p-1 text-neutral-300 hover:text-emerald"><ListPlus size={14} /></button>}
         <button title="Flag" onClick={() => onPatch({ flagged: !item.flagged })} className={`rounded-md p-1 ${item.flagged ? 'text-[#B7791F]' : 'text-neutral-300 hover:text-neutral-500'}`}><Flag size={14} fill={item.flagged ? 'currentColor' : 'none'} /></button>
         <button title="Delete" onClick={onDelete} className="rounded-md p-1 text-neutral-300 hover:text-red-600"><Trash2 size={14} /></button>
       </div>
       <div className="flex gap-2 sm:contents">
-        <MoneyInput label="Amount" value={planned} onChange={setPlanned} onCommit={() => Number(planned || 0) !== item.planned && onPatch({ planned: Number(planned || 0) })} />
+        {isParent ? (
+          <div className="flex-1 py-1 pr-2 text-right text-sm font-semibold" title="Total of the sub-lines">{zar(item.planned)}</div>
+        ) : (
+          <MoneyInput label="Amount" value={planned} onChange={setPlanned} onCommit={() => Number(planned || 0) !== item.planned && onPatch({ planned: Number(planned || 0) })} />
+        )}
       </div>
     </div>
   );
